@@ -67,6 +67,7 @@ pub(super) struct DesktopOwnIdentity {
     pub(super) binding: String,
     pub(super) label: String,
     pub(super) known_wikidict: bool,
+    pub(super) known_mydl: bool,
     pub(super) known_mycal: bool,
     #[cfg(feature = "gallery-owner-review")]
     pub(super) gallery: Option<super::gallery_owner::Candidate>,
@@ -269,6 +270,7 @@ fn identity(path: &Path, file: &File, stamp: FileStamp) -> io::Result<DesktopOwn
         binding: hex::encode(binding.finalize()),
         label: label.to_owned(),
         known_wikidict: historical_wikidict_path(path, stamp.uid),
+        known_mydl: stamp.uid == 0 && path.as_os_str() == "/usr/bin/mydl-desktop",
         known_mycal: mycal_path(path, stamp.uid),
         known_mykb: stamp.uid == 0 && path == Path::new("/usr/bin/mykb"),
         known_myfm: stamp.uid == 0 && path == Path::new("/usr/bin/myfm"),
@@ -588,6 +590,7 @@ pub(super) fn desktop_identity_fixture(path: &str, uid: u32) -> DesktopOwnIdenti
         namespace: "owned-app-v1:test-linux".into(),
         binding: "f".repeat(64),
         label: "MyCal".into(),
+        known_mydl: uid == 0 && path == "/usr/bin/mydl-desktop",
         known_mycal: mycal_path(Path::new(path), uid),
         #[cfg(feature = "gallery-owner-review")]
         gallery: super::gallery_owner::linux(Path::new(path), uid, 0, 0o100755, *b"\x7fELF"),

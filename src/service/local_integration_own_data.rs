@@ -18,6 +18,8 @@ const OWNER_MARKER: &str = "centeral.owner_binding_v1";
 const WIKIDICT_NAMESPACE: &str = "app.smallthingz.dict";
 const WIKIDICT_RESOURCE: &str = "account-only-v1:learning-v1";
 const WIKIDICT_SIGNER: &str = "3866bc43d3dd58bc0cfa9c716a93aaa6f34abdfaa7315a3b924079397d1decfe";
+const MYDL_PACKAGE: &str = "app.itsmesamey.mydl";
+const MYDL_RESOURCE: &str = "account-only-v1:mydl-requests-v1";
 const MYCAL_PACKAGE: &str = "app.itsmesamey.mycal";
 const MYCAL_SIGNER: &str = "3866bc43d3dd58bc0cfa9c716a93aaa6f34abdfaa7315a3b924079397d1decfe";
 const MYCAL_RESOURCE: &str = "account-only-v1:mycal-v1";
@@ -137,7 +139,7 @@ impl OwnDataDescriptor {
         if let Some(owner) = gallery_owner::android(&principal.package_name, &principal.signer_sha256)? {
             return Ok(Self::gallery(owner));
         }
-        if principal.package_name == MYCAL_PACKAGE
+        if matches!(principal.package_name.as_str(), MYCAL_PACKAGE | MYDL_PACKAGE)
             && principal.signer_sha256.as_slice() != [MYCAL_SIGNER]
         {
             return Err("Original application signing identity changed");
@@ -178,6 +180,9 @@ impl OwnDataDescriptor {
         #[cfg(feature = "gallery-owner-review")]
         if let Some(owner) = identity.gallery {
             return Self::gallery(owner);
+        }
+        if identity.known_mydl {
+            return Self::package_descriptor(MYDL_PACKAGE, &[MYCAL_SIGNER.to_owned()]);
         }
         if identity.known_mycal {
             return Self::package_descriptor(MYCAL_PACKAGE, &[MYCAL_SIGNER.to_owned()]);
@@ -231,6 +236,9 @@ impl OwnDataDescriptor {
         self.historical_package && self.package == MYCAL_PACKAGE
     }
     fn permits_resource(&self, id: &str) -> bool {
+        if self.package == MYDL_PACKAGE {
+            return self.historical_package && id == MYDL_RESOURCE;
+        }
         if self.is_mycal() {
             return id == MYCAL_RESOURCE;
         }
@@ -238,6 +246,7 @@ impl OwnDataDescriptor {
     }
     fn registration_allowed(&self, reg: &ResourceRegistration) -> bool {
         reg.kind == ResourceKind::KeyValue && self.permits_resource(&reg.id)
+            && (self.package != MYDL_PACKAGE || reg.display_name == "MyDL")
             && (!self.is_mycal() || reg.display_name == MYCAL_LABEL)
             && if let Some(owner)=self.historical {
                 owner.label(&reg.id)==Some(reg.display_name.as_str()) && reg.metadata.len() == 1
@@ -314,6 +323,7 @@ impl OwnDataDescriptor {
             && account_only_resource(resource)
             && scoped_local_owner(state, resource)
             && self.permits_resource(&resource.key.resource_id)
+            && (self.package != MYDL_PACKAGE || resource.display_name == "MyDL")
             && (!self.is_mycal() || resource.display_name == MYCAL_LABEL)
             && if let Some(owner)=self.historical {
                 owner.label(&resource.key.resource_id)==Some(resource.display_name.as_str()) && resource.metadata.len() == 1
@@ -1056,6 +1066,23 @@ mod tests {
             assert!(desktop.is_gallery());
             assert!(desktop.permits_resource(id));
             assert_ne!(desktop, descriptor);
+        }
+    }
+
+    #[test]
+    fn mydl_only_pinned_signer_and_exact_request_resource() {
+        let mut app = principal(MYDL_PACKAGE, b'a', 12345);
+        assert!(OwnDataDescriptor::from_principal(&app).is_err());
+        app.signer_sha256 = vec![MYCAL_SIGNER.into()];
+        let owner = OwnDataDescriptor::from_principal(&app).unwrap();
+        assert!(owner.registration_allowed(&owner.registration(MYDL_RESOURCE.into(), "MyDL".into())));
+        assert!(!owner.permits_resource(MYCAL_RESOURCE));
+        #[cfg(all(target_os="linux", feature="desktop-owned-data"))]
+        {
+            use crate::service::desktop_own_data_identity::desktop_identity_fixture;
+            let desktop = |uid| OwnDataDescriptor::desktop(&desktop_identity_fixture("/usr/bin/mydl-desktop", uid));
+            assert_eq!(desktop(0), owner);
+            assert_ne!(desktop(1000), owner);
         }
     }
 

@@ -63,6 +63,7 @@ pub(super) struct DesktopOwnIdentity {
     pub(super) binding: String,
     pub(super) label: String,
     pub(super) known_wikidict: bool,
+    pub(super) known_mycal: bool,
     known_mykb: bool,
     known_myfm: bool,
     pub(super) known_control:bool,
@@ -170,6 +171,10 @@ fn historical_wikidict_path(path: &Path, uid: u32) -> bool {
     uid == 0 && path == Path::new("/usr/bin/wikidict")
 }
 
+fn mycal_path(path: &Path, uid: u32) -> bool {
+    uid == 0 && path == Path::new("/usr/bin/MyCal")
+}
+
 fn identity(path: &Path, file: &File, stamp: FileStamp) -> io::Result<DesktopOwnIdentity> {
     let path_bytes = path.as_os_str().as_bytes();
     if path_bytes.len() > 4096 {
@@ -246,6 +251,7 @@ fn identity(path: &Path, file: &File, stamp: FileStamp) -> io::Result<DesktopOwn
         binding: hex::encode(binding.finalize()),
         label: label.to_owned(),
         known_wikidict: historical_wikidict_path(path, stamp.uid),
+        known_mycal: mycal_path(path, stamp.uid),
         known_mykb: stamp.uid == 0 && path == Path::new("/usr/bin/mykb"),
         known_myfm: stamp.uid == 0 && path == Path::new("/usr/bin/myfm"),
         known_control:stamp.uid==0&&path==Path::new("/usr/bin/control"),
@@ -556,6 +562,21 @@ pub(super) fn serve_connection(
         .map_err(|_|"Original application data owner unavailable")?;
     let mut socket=DesktopSocket::new(connection,peer);
     runtime.block_on(exchange.serve(&mut socket)).map_err(|_|"Resource exchange unavailable")
+}
+
+#[cfg(test)]
+pub(super) fn mycal_identity_fixture(path: &str, uid: u32) -> DesktopOwnIdentity {
+    DesktopOwnIdentity {
+        namespace: "owned-app-v1:test-linux".into(),
+        binding: "f".repeat(64),
+        label: "MyCal".into(),
+        known_mycal: mycal_path(Path::new(path), uid),
+        known_wikidict: false,
+        known_mykb: false,
+        known_myfm: false,
+        known_control: false,
+        known_mymail: false,
+    }
 }
 
 #[cfg(test)]

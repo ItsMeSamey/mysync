@@ -16,6 +16,10 @@ const OWNER_MARKER: &str = "centeral.owner_binding_v1";
 const WIKIDICT_NAMESPACE: &str = "app.smallthingz.dict";
 const WIKIDICT_RESOURCE: &str = "account-only-v1:learning-v1";
 const WIKIDICT_SIGNER: &str = "3866bc43d3dd58bc0cfa9c716a93aaa6f34abdfaa7315a3b924079397d1decfe";
+const MYCAL_PACKAGE: &str = "dev.mycal";
+const MYCAL_SIGNER: &str = "f4a8e56a4ddce7b46ab34c757c3e1e7e4c6e1ffd97c2d437a6bd447096ae4aab";
+const MYCAL_RESOURCE: &str = "account-only-v1:mycal-v1";
+const MYCAL_LABEL: &str = "MyCal";
 const CONTROL_NAMESPACE:&str="app.smallthingz.control";
 const CONTROL_RESOURCE:&str="account-only-v1:control.browser-sync.v1";
 #[cfg(any(all(target_os="linux",feature="desktop-native-control"),feature="android-native-specialized"))]
@@ -110,7 +114,19 @@ impl OwnDataDescriptor {
             }
             return Ok(Self::wikidict());
         }
-        let package = principal.package_name.as_bytes();
+        if principal.package_name == MYCAL_PACKAGE
+            && principal.signer_sha256.as_slice() != [MYCAL_SIGNER]
+        {
+            return Err("Original application signing identity changed");
+        }
+        Ok(Self::package_descriptor(&principal.package_name, &principal.signer_sha256))
+    }
+
+    // Retain the ordinary Android namespace and owner marker. Only the
+    // verified package or its exact OS-installed desktop counterpart may
+    // reach this binding. Neither identity is supplied over the wire.
+    fn package_descriptor(name: &str, signers: &[String]) -> Self {
+        let package = name.as_bytes();
         let mut namespace_hash = Sha256::new();
         namespace_hash.update(b"MySync account-owned application namespace v1\0");
         namespace_hash.update((package.len() as u32).to_be_bytes());
@@ -120,22 +136,25 @@ impl OwnDataDescriptor {
         hasher.update(b"MySync verified application signing binding v1\0");
         hasher.update((package.len() as u32).to_be_bytes());
         hasher.update(package);
-        hasher.update((principal.signer_sha256.len() as u32).to_be_bytes());
-        for signer in &principal.signer_sha256 {
+        hasher.update((signers.len() as u32).to_be_bytes());
+        for signer in signers {
             hasher.update(signer.as_bytes());
         }
         let binding = hex::encode(hasher.finalize());
-        Ok(Self {
-            package: principal.package_name.clone(),
+        Self {
+            package: name.to_owned(),
             historical_package: true,
             namespace: format!("{NAMESPACE_PREFIX}{namespace}"),
             binding,
             historical: None,
-        })
+        }
     }
 
     #[cfg(all(target_os="linux",feature="desktop-owned-data"))]
     fn desktop(identity:&super::super::desktop_own_data_identity::DesktopOwnIdentity)->Self{
+        if identity.known_mycal {
+            return Self::package_descriptor(MYCAL_PACKAGE, &[MYCAL_SIGNER.to_owned()]);
+        }
         if identity.known_wikidict {
             return Self::wikidict();
         }
@@ -164,11 +183,18 @@ impl OwnDataDescriptor {
         Self{package:"BetterMail".into(),historical_package:false,namespace:MAIL_NAMESPACE.into(),binding:String::new(),historical:Some(HistoricalOwned::Mail)}
     }
     fn known_mail(&self)->bool{self.historical==Some(HistoricalOwned::Mail)}
+    fn is_mycal(&self) -> bool {
+        self.historical_package && self.package == MYCAL_PACKAGE
+    }
     fn permits_resource(&self, id: &str) -> bool {
+        if self.is_mycal() {
+            return id == MYCAL_RESOURCE;
+        }
         self.historical.is_none_or(|owner|owner.label(id).is_some())
     }
     fn registration_allowed(&self, reg: &ResourceRegistration) -> bool {
         reg.kind == ResourceKind::KeyValue && self.permits_resource(&reg.id)
+            && (!self.is_mycal() || reg.display_name == MYCAL_LABEL)
             && if let Some(owner)=self.historical {
                 owner.label(&reg.id)==Some(reg.display_name.as_str()) && reg.metadata.len() == 1
                     && reg.metadata.get(ACCOUNT_ONLY_RESOURCE_SCOPE_KEY).map(String::as_str) == Some(ACCOUNT_ONLY_RESOURCE_SCOPE_V1)
@@ -244,6 +270,7 @@ impl OwnDataDescriptor {
             && account_only_resource(resource)
             && scoped_local_owner(state, resource)
             && self.permits_resource(&resource.key.resource_id)
+            && (!self.is_mycal() || resource.display_name == MYCAL_LABEL)
             && if let Some(owner)=self.historical {
                 owner.label(&resource.key.resource_id)==Some(resource.display_name.as_str()) && resource.metadata.len() == 1
                     && resource.metadata.get(ACCOUNT_ONLY_RESOURCE_SCOPE_KEY).map(String::as_str) == Some(ACCOUNT_ONLY_RESOURCE_SCOPE_V1)
@@ -834,6 +861,61 @@ mod tests {
         }
         out
     }
+    #[test]
+    fn mycal_only_pinned_signer_and_exact_account_resource() {
+        let mut phone = principal(MYCAL_PACKAGE, b'a', 12345);
+        assert!(OwnDataDescriptor::from_principal(&phone).is_err());
+        phone.signer_sha256 = vec![MYCAL_SIGNER.into()];
+        let descriptor = OwnDataDescriptor::from_principal(&phone).unwrap();
+        assert!(reserved_namespace(descriptor.namespace()));
+        let reg = descriptor.registration(MYCAL_RESOURCE.into(), MYCAL_LABEL.into());
+        assert!(descriptor.registration_allowed(&reg));
+        assert_eq!(reg.metadata.get(OWNER_MARKER), Some(&descriptor.binding));
+        assert!(!descriptor.registration_allowed(&descriptor.registration(
+            MYCAL_RESOURCE.into(), "Other".into(),
+        )));
+        assert!(!descriptor.registration_allowed(&descriptor.registration(
+            "account-only-v1:other".into(), MYCAL_LABEL.into(),
+        )));
+        phone.signer_sha256.push("f".repeat(64));
+        assert!(OwnDataDescriptor::from_principal(&phone).is_err());
+    }
+
+    #[cfg(all(target_os = "linux", feature = "desktop-owned-data"))]
+    #[test]
+    fn mycal_fresh_pair_and_reinstall_share_only_the_verified_identity() {
+        use crate::service::desktop_own_data_identity::mycal_identity_fixture;
+        let mut phone = principal(MYCAL_PACKAGE, b'a', 12345);
+        phone.signer_sha256 = vec![MYCAL_SIGNER.into()];
+        let android = OwnDataDescriptor::from_principal(&phone).unwrap();
+        phone.uid = 23456;
+        assert_eq!(OwnDataDescriptor::from_principal(&phone).unwrap(), android);
+        let desktop = OwnDataDescriptor::desktop(&mycal_identity_fixture("/usr/bin/MyCal", 0));
+        assert_eq!(desktop, android);
+        for (path, uid) in [("/usr/bin/MyCal", 1000), ("/opt/MyCal", 0), ("/usr/bin/mycal", 0)] {
+            let other = OwnDataDescriptor::desktop(&mycal_identity_fixture(path, uid));
+            assert_ne!(other.namespace(), android.namespace());
+        }
+        let account = "c".repeat(64);
+        let mut state = ServiceState { local_public_key: account.clone(), ..Default::default() };
+        assert!(android.check_current(&state, &account).is_ok());
+        assert!(desktop.check_current(&state, &account).is_ok());
+        let reg = android.registration(MYCAL_RESOURCE.into(), MYCAL_LABEL.into());
+        let key = ResourceKey { app_id: android.namespace().into(), resource_id: reg.id };
+        state.resource_owners.insert(resource_entity_id(&key), account.clone());
+        state.apps.push(AppRecord {
+            id: key.app_id.clone(), display_name: android.package.clone(), protocols: vec![],
+        });
+        state.resources.push(ResourceRecord {
+            key, display_name: reg.display_name, kind: reg.kind,
+            public_key: "e".repeat(64), metadata: reg.metadata,
+        });
+        assert!(desktop.check_current(&state, &account).is_ok());
+        assert!(desktop.check_current(&state, &"d".repeat(64)).is_err());
+        state.resources[0].metadata.remove(OWNER_MARKER);
+        assert!(desktop.check_current(&state, &account).is_err());
+    }
+
     #[test]
     fn wikidict_pinned_original_scope_no_alias_or_marker_rewrite() {
         let mut pinned = principal(WIKIDICT_NAMESPACE, b'a', 12345);

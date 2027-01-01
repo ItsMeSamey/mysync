@@ -27,10 +27,10 @@ class PasswordsBrokerAdmissionTest {
         assertFalse(checkedPasswordsCall("identity", "other", false))
         assertFalse(checkedPasswordsCall("identity", null, true))
         assertFalse(checkedPasswordsCall("get_identity", null, false))
-        val base = "content://com.smallthingz.centeral.passwords"
+        val base = "content://app.itsmesamey.mysync.passwords"
         assertEquals(account, passwordsSyncAccount(Uri.parse("$base/sync/$account"), "rw"))
         for (uri in listOf("$base/probe/$account", "$base/sync/$account?x=1", "$base/sync/$account/",
-            "$base/sync%2f$account", "$base/sync/$account/extra", "content://org.smallthingz.mypass.passwords/sync/$account")) {
+            "$base/sync%2f$account", "$base/sync/$account/extra", "content://org.smallthingz.mypass.passwords/sync/$account", "content://com.smallthingz.centeral.passwords/sync/$account")) {
             assertNull(passwordsSyncAccount(Uri.parse(uri), "rw"))
         }
         assertNull(passwordsSyncAccount(Uri.parse("$base/sync/$account"), "r"))

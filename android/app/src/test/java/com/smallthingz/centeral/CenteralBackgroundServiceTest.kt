@@ -40,6 +40,61 @@ class CenteralBackgroundServiceTest {
         clearPendingProviderReadyForTest()
     }
 
+    @Test fun throwingOwnerCloseStillRetiresEveryOriginalAndAllowsForegroundRetry() {
+        val app = RuntimeEnvironment.getApplication()
+        val controller = createService()
+        val service = controller.get()
+        service.onStartCommand(null, 0, 1)
+        val failure = IllegalStateException("owned close failed")
+        val later = IllegalStateException("owned later close failed")
+        service.rejectLocalClose["Keyboard"] = failure
+        service.rejectLocalClose["Passwords"] = later
+        try {
+            assertSame(failure, assertThrows(IllegalStateException::class.java) { service.onDestroy() })
+            assertArrayEquals(arrayOf<Throwable>(later), failure.suppressed)
+            assertEquals(listOf("Keyboard", "ResourceWake", "MyFmDemand", "typed-keyboard", "typed-mail",
+                "typed-control", "typed-fm", "Passwords", "MyFmUpload"), service.localCloses)
+            assertEquals(1, service.observerCloseCalls)
+            assertEquals(1, service.retiredSessions.size)
+        } finally { controllers.remove(controller) }
+        assertTrue(CenteralBackgroundService.retryOnForeground(app))
+        val retry = requireNotNull(shadowOf(app).nextStartedService)
+        val replacement = createService().get()
+        replacement.onStartCommand(retry, 0, 1)
+        assertNotNull(shadowOf(replacement).getLastForegroundNotification())
+        assertEquals(1, replacement.initializationCalls)
+    }
+
+    @Test fun rejectedOrdinaryStartRetriesOnceOnForegroundAndNotWhileOwned() {
+        val app = RuntimeEnvironment.getApplication()
+        val context = RejectingStartContext(app)
+        assertFalse(CenteralBackgroundService.start(context))
+        assertNull(shadowOf(app).nextStartedService)
+        context.rejectStarts = false
+        assertTrue(CenteralBackgroundService.retryOnForeground(context))
+        val first = requireNotNull(shadowOf(app).nextStartedService)
+        assertNull(first.action)
+        assertTrue(CenteralBackgroundService.retryOnForeground(context))
+        assertNull(shadowOf(app).nextStartedService)
+        val service = createService().get()
+        service.onStartCommand(first, 0, 1)
+        service.emitState(authenticated())
+        assertEquals(1, service.initializationCalls)
+        assertTrue(CenteralBackgroundService.retryOnForeground(context))
+        assertTrue(CenteralBackgroundService.retryOnNotificationPermissionReturn(context))
+        assertNull(shadowOf(app).nextStartedService)
+        service.postState(failedBootstrap()); idle()
+        assertTrue(shadowOf(service).isForegroundStopped())
+        assertTrue(CenteralBackgroundService.retryOnForeground(context))
+        val second = requireNotNull(shadowOf(app).nextStartedService)
+        assertNull(second.action)
+        assertTrue(CenteralBackgroundService.retryOnForeground(context))
+        assertNull(shadowOf(app).nextStartedService)
+        service.onStartCommand(second, 0, 2)
+        assertEquals(2, service.initializationCalls)
+        assertNotNull(shadowOf(service).getLastForegroundNotification())
+    }
+
     @Test fun bootstrapFailureRemovesForegroundAndAllowsNextStart() {
         val service = createService().get()
         service.onStartCommand(null, 0, 1)
@@ -178,10 +233,12 @@ class CenteralBackgroundServiceTest {
         val stale = Intent(ready).putExtra("provider_process_generation", "earlier-process")
         val missingRequest = Intent(ready).apply { removeExtra("provider_ready_request") }
         for (intent in listOf(missing, stale, missingRequest)) {
-            val service = createService().get()
+            val controller = createService()
+            val service = controller.get()
             service.onStartCommand(intent, Service.START_FLAG_RETRY, 1)
             assertEquals(listOf(true), service.observerRequests)
             assertNotNull(shadowOf(service).getLastForegroundNotification())
+            controller.destroy(); controllers.remove(controller)
         }
     }
 
@@ -404,6 +461,7 @@ class CenteralBackgroundServiceTest {
         internal val localAccountChanges = mutableListOf<Triple<String, String?, Long>>()
         internal val localCloses = mutableListOf<String>()
         internal var rejectLocalStart: ProviderLocalIntegrationKind? = null
+        internal val rejectLocalClose = mutableMapOf<String, RuntimeException>()
         internal val sessions = mutableListOf<TransferForegroundSession>()
         internal val retiredSessions = mutableListOf<TransferForegroundSession>()
         val listenCalls = mutableListOf<Pair<String, Long>>()
@@ -433,6 +491,7 @@ class CenteralBackgroundServiceTest {
                     check(!closed) { "Local owner retired twice" }
                     closed = true
                     localCloses += label
+                    rejectLocalClose[label]?.let { throw it }
                 })
             }
         }
@@ -465,4 +524,6 @@ class CenteralBackgroundServiceTest {
 internal fun clearPendingProviderReadyForTest() {
     ReflectionHelpers.getStaticField<AtomicReference<String?>>(CenteralBackgroundService::class.java,
         "pendingProviderReady").set(null)
+    ReflectionHelpers.getStaticField<AtomicReference<Any?>>(CenteralBackgroundService::class.java,
+        "serviceStartOwnership").set(null)
 }

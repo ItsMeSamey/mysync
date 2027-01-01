@@ -41,8 +41,8 @@ class KeyboardOsPolicyTest {
         val cert = stream.use { CertificateFactory.getInstance("X.509").generateCertificate(it) }
         return Signature(cert.encoded)
     }
-    private val publicSignature by lazy { signature("/keyboard-release-public-cert.pem") }
-    private val centralSignature by lazy { signature("/centeral-release-public-cert.pem") }
+    private val publicSignature by lazy { signature("/centeral-release-public-cert.pem") }
+    private val centralSignature by lazy { signature("/keyboard-release-public-cert.pem") }
     private val foreignSignature = Signature(byteArrayOf(1, 2, 3, 4))
 
     @Suppress("DEPRECATION")
@@ -73,8 +73,8 @@ class KeyboardOsPolicyTest {
             listOf(InputMethodInfo(ime.packageName, ime.className, "MyKB fixture", null)))
         install()
         // API28 has no knownSigner support. Use an explicitly same-signer
-        // provider fixture for positive verifier cases; real production
-        // Centeral has a distinct signer and must fail closed on API28.
+        // provider fixture for positive verifier cases; the deliberately
+        // distinct legacy test certificate must fail closed on API28.
         providerSigner(if (Build.VERSION.SDK_INT < 31) publicSignature else centralSignature)
     }
 

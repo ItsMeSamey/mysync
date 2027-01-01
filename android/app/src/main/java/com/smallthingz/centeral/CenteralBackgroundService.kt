@@ -31,6 +31,9 @@ internal class ProviderLocalIntegrationSession(
 }
 
 open class CenteralBackgroundService : Service() {
+    // One actual Service lifetime owns ordinary start admission. The token
+    // contains no Activity/Context and cannot be transferred to a successor.
+    private val serviceOwnership = Any()
     private val mainHandler = Handler(Looper.getMainLooper())
     private var startupAttempt: Any? = null
     private var latestStartId = 0
@@ -47,6 +50,7 @@ open class CenteralBackgroundService : Service() {
     private val transfers by lazy { FileTransferRuntime.get(applicationContext) }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (!claimService(serviceOwnership)) return START_NOT_STICKY
         latestStartId = startId
         val readyRequest = intent?.getStringExtra(EXTRA_READY_REQUEST)
         val pendingRequest = pendingProviderReady.get()
@@ -63,7 +67,7 @@ open class CenteralBackgroundService : Service() {
                 promoteProviderForeground(false)
             } catch (failure: RuntimeException) {
                 android.util.Log.w("Centeral", "provider foreground promotion failed", failure)
-                stopSelf(startId)
+                try { stopSelf(startId) } finally { releaseService(serviceOwnership) }
                 return START_NOT_STICKY
             }
             val attempt = Any()
@@ -97,12 +101,9 @@ open class CenteralBackgroundService : Service() {
                     if (state.operation != null) return@observeTransferAccount
                     val identity = state.identity
                     if (state.bootstrapError != null) {
-                        startupAttempt = null
-                        closeAccountObserver()
-                        transferForegroundEnded("Provider bootstrap failed")
-                        android.util.Log.e("Centeral", "provider bootstrap failed")
-                        stopForeground(STOP_FOREGROUND_REMOVE)
-                        stopSelfResult(latestStartId)
+                        val cleanup = retireService("Provider bootstrap failed", stop = { stopSelfResult(latestStartId) })
+                        if (cleanup == null) android.util.Log.e("Centeral", "provider bootstrap failed")
+                        else android.util.Log.e("Centeral", "provider bootstrap failed", cleanup)
                     } else if (identity?.authenticated == true) {
                         // Separate from listenIdentity: capture an actual native Provider generation on this idle observation.
                         announceManagedAccount(identity.publicId, state.accountGeneration)
@@ -124,42 +125,61 @@ open class CenteralBackgroundService : Service() {
                 }
                 if (providerReady) pendingProviderReady.compareAndSet(pendingRequest, null)
             } catch (failure: RuntimeException) {
-                startupAttempt = null
-                closeAccountObserver()
-                transferForegroundEnded("Provider startup failed")
+                val cleanup = retireService("Provider startup failed", stop = { stopSelfResult(latestStartId) })
+                if (cleanup != null && cleanup !== failure) failure.addSuppressed(cleanup)
                 android.util.Log.e("Centeral", "provider startup failed", failure)
-                stopForeground(STOP_FOREGROUND_REMOVE)
-                stopSelfResult(latestStartId)
                 return START_NOT_STICKY
             }
         }
         return START_STICKY
     }
 
+    // Detach every exact field before invoking any callback; an individual
+    // close failure must neither strand the readiness token nor skip another
+    // owner. Keep the first failure and attach later ones in actual order.
+    private class RetirementFailures {
+        var first: RuntimeException? = null
+            private set
+        fun attempt(action: () -> Unit) {
+            try { action() } catch (failure: RuntimeException) {
+                val prior = first
+                if (prior == null) first = failure else if (prior !== failure) prior.addSuppressed(failure)
+            }
+        }
+    }
+
     private fun closeAccountObserver() {
-        val previous = accountObserver
-        accountObserver = null
-        listenIdentity = null
-        val originalLan=lanOwner
-        lanOwner = null
-        try {originalLan?.close()} catch(_:RuntimeException){android.util.Log.w("MySync","Original LAN service close unavailable")}
-        val keyboard = keyboardBroker
-        keyboardBroker = null
-        keyboard?.close()
-        resourceWake?.close()
-        resourceWake = null
-        myFmDemandOwner?.close()
-        myFmDemandOwner=null
-        val typed = typedResourceOwners
-        typedResourceOwners = emptyList()
-        typed.asReversed().forEach { runCatching { it.close() } }
-        val passwords = passwordsBroker
-        passwordsBroker = null
-        passwords?.close()
-        val upload=myFmUploadOwner
-        myFmUploadOwner=null
-        upload?.close()
-        previous?.close()
+        val previous = accountObserver; accountObserver = null; listenIdentity = null
+        val originalLan = lanOwner; lanOwner = null
+        val keyboard = keyboardBroker; keyboardBroker = null
+        val wake = resourceWake; resourceWake = null
+        val demand = myFmDemandOwner; myFmDemandOwner = null
+        val typed = typedResourceOwners; typedResourceOwners = emptyList()
+        val passwords = passwordsBroker; passwordsBroker = null
+        val upload = myFmUploadOwner; myFmUploadOwner = null
+        val failures = RetirementFailures()
+        failures.attempt { originalLan?.close() }
+        failures.attempt { keyboard?.close() }
+        failures.attempt { wake?.close() }
+        failures.attempt { demand?.close() }
+        typed.asReversed().forEach { failures.attempt { it.close() } }
+        failures.attempt { passwords?.close() }
+        failures.attempt { upload?.close() }
+        failures.attempt { previous?.close() }
+        failures.first?.let { throw it }
+    }
+
+    private fun retireService(reason: String, first: () -> Unit = {}, stop: () -> Unit): RuntimeException? {
+        startupAttempt = null
+        val failures = RetirementFailures()
+        try {
+            failures.attempt(first)
+            failures.attempt { closeAccountObserver() }
+            failures.attempt { transferForegroundEnded(reason) }
+            failures.attempt { stopForeground(STOP_FOREGROUND_REMOVE) }
+            failures.attempt(stop)
+        } finally { releaseService(serviceOwnership) }
+        return failures.first
     }
 
     internal open fun startLanDiscovery(): LanAccountSession? = try {
@@ -248,14 +268,17 @@ open class CenteralBackgroundService : Service() {
             promoteDataSync = { promoteProviderForeground(true) },
             returnToMessaging = { promoteProviderForeground(false) },
             invalidated = { session, reason ->
-                if (transferForeground === session) transferForeground = null
-                retireTransferForeground(session)
-                android.util.Log.w("Centeral", reason)
-                if (startupAttempt != null) {
-                    startupAttempt = null
-                    closeAccountObserver()
-                    stopForeground(STOP_FOREGROUND_REMOVE)
-                    stopSelf()
+                val current = transferForeground === session
+                if (current) transferForeground = null
+                if (current && startupAttempt != null) {
+                    val cleanup = retireService(reason, first = { retireTransferForeground(session) }, stop = { stopSelf() })
+                    if (cleanup == null) android.util.Log.w("Centeral", reason)
+                    else android.util.Log.w("Centeral", reason, cleanup)
+                } else {
+                    // This exact old transfer owner still needs retirement,
+                    // but a delayed callback must not stop a replacement.
+                    retireTransferForeground(session)
+                    android.util.Log.w("Centeral", reason)
                 }
             },
         )
@@ -271,11 +294,8 @@ open class CenteralBackgroundService : Service() {
 
     override fun onTimeout(startId: Int, fgsType: Int) {
         if (fgsType and ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC != 0) {
-            startupAttempt = null
-            closeAccountObserver()
-            transferForegroundEnded("File transfer foreground time limit reached")
-            stopForeground(STOP_FOREGROUND_REMOVE)
-            stopSelf()
+            val cleanup = retireService("File transfer foreground time limit reached", stop = { stopSelf() })
+            if (cleanup != null) android.util.Log.w("Centeral", "File transfer foreground time limit cleanup failed", cleanup)
         } else {
             super.onTimeout(startId, fgsType)
         }
@@ -283,9 +303,13 @@ open class CenteralBackgroundService : Service() {
 
     override fun onDestroy() {
         startupAttempt = null
-        closeAccountObserver()
-        transferForegroundEnded("Provider service ended")
-        super.onDestroy()
+        val failures = RetirementFailures()
+        try {
+            failures.attempt { closeAccountObserver() }
+            failures.attempt { transferForegroundEnded("Provider service ended") }
+            failures.attempt { super.onDestroy() }
+        } finally { releaseService(serviceOwnership) }
+        failures.first?.let { throw it }
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -315,7 +339,48 @@ open class CenteralBackgroundService : Service() {
         private val processGeneration = java.util.UUID.randomUUID().toString()
         private val pendingProviderReady = AtomicReference<String?>(null)
 
-        fun start(context: Context): Boolean = start(context, Intent(context, CenteralBackgroundService::class.java))
+        private sealed interface ServiceStartOwnership
+        private class OrdinaryStartRequest : ServiceStartOwnership
+        private class ActualServiceOwner(val token: Any) : ServiceStartOwnership
+        private val serviceStartOwnership = AtomicReference<ServiceStartOwnership?>(null)
+
+        // Accepted ordinary starts coalesce until actual Service ownership or
+        // a definite rejected/retired original. No polling and no retry timer.
+        fun start(context: Context): Boolean {
+            val request = OrdinaryStartRequest()
+            if (!serviceStartOwnership.compareAndSet(null, request)) return true
+            val accepted = start(context, Intent(context, CenteralBackgroundService::class.java))
+            if (!accepted) serviceStartOwnership.compareAndSet(request, null)
+            return accepted
+        }
+
+        private fun claimService(token: Any): Boolean {
+            while (true) {
+                val prior = serviceStartOwnership.get()
+                if (prior is ActualServiceOwner) return prior.token === token
+                if (serviceStartOwnership.compareAndSet(prior, ActualServiceOwner(token))) return true
+            }
+        }
+
+        private fun releaseService(token: Any) {
+            while (true) {
+                val prior = serviceStartOwnership.get() as? ActualServiceOwner ?: return
+                if (prior.token !== token || serviceStartOwnership.compareAndSet(prior, null)) return
+            }
+        }
+
+        // Existing provider-ready notification retains its own exact token and
+        // redelivery behavior. Ordinary Activity re-entry also repairs a
+        // service failure that occurred before any ready token was created.
+        internal fun retryOnForeground(context: Context): Boolean {
+            val request = pendingProviderReady.get()
+            return if (request != null) requestProviderReady(context, request) else start(context)
+        }
+
+        // Permission return is an additional foreground opportunity only if
+        // there is no retained ordinary request or actual Service owner.
+        internal fun retryOnNotificationPermissionReturn(context: Context): Boolean =
+            if (serviceStartOwnership.get() == null) retryOnForeground(context) else true
 
         internal fun providerReady(context: Context): Boolean {
             val request = java.util.UUID.randomUUID().toString()

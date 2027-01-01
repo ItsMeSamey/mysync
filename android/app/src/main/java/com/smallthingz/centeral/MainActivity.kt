@@ -480,11 +480,18 @@ class MainActivity : ComponentActivity() {
         super.onStart()
         started = true
         AndroidLanDiscovery.permissionChanged()
-        CenteralBackgroundService.retryPendingProviderReady(applicationContext)
+        CenteralBackgroundService.retryOnForeground(applicationContext)
         val initial = initialStartBootstrap
         initialStartBootstrap = null
         account.reconcileForStart(initial)
         schedule()
+    }
+
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<String>, grantResults: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == 1001 && started && !closed) {
+            CenteralBackgroundService.retryOnNotificationPermissionReturn(applicationContext)
+        }
     }
 
     override fun onResume() {

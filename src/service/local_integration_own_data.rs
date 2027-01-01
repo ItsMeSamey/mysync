@@ -46,13 +46,15 @@ fn mail_registration_current(service:&CenteralService,state:&ServiceState)->Resu
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 enum HistoricalOwned {
     WikiDict, Control, Mail,
-    // No label in the generic registration allowlist, including the proposed resource.
+    // Only the typed registration below may select the local peer.
     #[cfg(feature = "gallery-owner-review")]
     Gallery(gallery_owner::Candidate),
 }
 impl HistoricalOwned{
     fn label(self,id:&str)->Option<&'static str>{
         match (self,id){
+            #[cfg(feature = "gallery-owner-review")]
+            (Self::Gallery(candidate), id) if id == candidate.resource => Some(candidate.label),
             (Self::WikiDict,WIKIDICT_RESOURCE)=>Some("Learning"),
             (Self::Control,CONTROL_RESOURCE)=>Some("Control settings and scripts"),
             (Self::Mail,MAIL_CREDENTIALS)=>Some("BetterMail credentials"),
@@ -212,7 +214,7 @@ impl OwnDataDescriptor {
             historical: Some(HistoricalOwned::Gallery(owner)),
         }
     }
-    fn roster_only(&self) -> bool {
+    fn is_gallery(&self) -> bool {
         #[cfg(feature = "gallery-owner-review")]
         if let Some(HistoricalOwned::Gallery(_)) = self.historical {
             return true;
@@ -267,9 +269,6 @@ impl OwnDataDescriptor {
         }
         let mut apps = state.apps.iter().filter(|app| app.id == self.namespace);
         let registered = apps.next();
-        if self.roster_only() && registered.is_some() {
-            return Err("Unverified Gallery namespace");
-        }
         if registered.is_some_and(|app| {
             if self.known_mail(){
                 app.display_name!="BetterMail"||!(app.protocols==["bettermail.auth.v1","bettermail.sync.v1"]
@@ -609,7 +608,7 @@ async fn open_descriptor(mut service:CenteralService,account:String,descriptor:O
         if current.next().is_some() || state.current_device_id != id || !hex(&id, 64) {
             return Err("Own-data local device unavailable".into());
         }
-        let roster=if descriptor.known_control()||descriptor.known_mail()||descriptor.roster_only(){Some(active_roster(&state,&id)?.into_iter().map(str::to_owned).collect())}else{None};
+        let roster=if descriptor.known_control()||descriptor.known_mail()||descriptor.is_gallery(){Some(active_roster(&state,&id)?.into_iter().map(str::to_owned).collect())}else{None};
         (id,roster)
     };
     let owner = Arc::new(OwnDataOwner {
@@ -775,13 +774,81 @@ impl OwnDataExchange {
         Ok(OwnDataReply::Value(value))
     }
 
+    #[cfg(feature = "gallery-owner-review")]
+    async fn register_gallery(
+        &self, candidate: gallery_owner::Candidate, label: &str, io: &mut impl PasswordsTransport,
+    ) -> Result<OwnDataReply, String> {
+        use crate::service::gallery_exchange::Binding;
+        // The local registration label selects an already linked peer. Only
+        // the canonical label is replicated. Neither peer can select the other remotely.
+        let peer = label.strip_prefix("MyGallery ").filter(|id| hex(id, 64) && *id != self.local)
+            .ok_or("Explicit Gallery peer required")?;
+        let phone_local = candidate.role == gallery_owner::Role::Phone;
+        let (phone, desktop) = if phone_local { (self.local.as_str(), peer) } else { (peer, self.local.as_str()) };
+        let app = candidate.namespace;
+        let id = candidate.resource;
+        {
+            let state = self.service.state.lock().await;
+            check(&self.service, &state, app)?;
+            if !active_roster(&state, &self.local)?.contains(peer) {
+                return Err("Gallery peer unavailable".into());
+            }
+            if let Some(binding) = &state.gallery_binding {
+                if binding.account != self.owner.account || binding.phone != phone || binding.desktop != desktop {
+                    return Err("Gallery pair changed".into());
+                }
+                if !state.resources.iter().any(|r| binding.current(&state, r).is_some()) {
+                    return Err("Gallery resource changed".into());
+                }
+                return Ok(OwnDataReply::Applied);
+            }
+            if !phone_local && !state.resources.iter().any(|r| r.key.app_id == app && r.key.resource_id == id) {
+                return Ok(OwnDataReply::Absent);
+            }
+        }
+        if phone_local {
+            let registration = self.owner.descriptor.registration(id.into(), candidate.label.into());
+            match self.service.register_resource_bound(app, registration, None, || io.check_live().is_ok()).await {
+                Response::Resource(_) => (),
+                Response::Error { code, .. } if code == "storage" => return Ok(OwnDataReply::Unknown),
+                _ => return Err("Gallery registration refused".into()),
+            }
+        }
+        let target = self.target(id).await?;
+        let mut state = self.service.state.lock().await;
+        io.check_live().map_err(|_| "Gallery registration cancelled")?;
+        let _lease = admit(&self.service, &state, app)?;
+        let binding = Binding { account: self.owner.account.clone(), phone: phone.into(), desktop: desktop.into(),
+            incarnation: target.resource.public_key.clone() };
+        if !state.resources.contains(&target.resource) || binding.current(&state, &target.resource).is_none() {
+            return Err("Gallery binding changed".into());
+        }
+        if let Some(previous) = &state.gallery_binding {
+            return if previous == &binding { Ok(OwnDataReply::Applied) } else { Err("Gallery pair changed".into()) };
+        }
+        state.gallery_binding = Some(binding);
+        if self.service.persist(&state).is_err() {
+            state.gallery_binding = None;
+            return Ok(OwnDataReply::Unknown);
+        }
+        Ok(OwnDataReply::Applied)
+    }
     async fn execute(
         &self,
         op: OwnDataOperation,
         io: &mut impl PasswordsTransport,
     ) -> Result<OwnDataReply, String> {
-        if self.owner.descriptor.roster_only() && !matches!(op, OwnDataOperation::Roster) {
-            return Err("Gallery requires an approved pair and verified original writer".into());
+        #[cfg(feature = "gallery-owner-review")]
+        if let Some(HistoricalOwned::Gallery(candidate)) = self.owner.descriptor.historical {
+            match &op {
+                OwnDataOperation::Roster => (),
+                OwnDataOperation::Register { id, label } if id == candidate.resource => {
+                    return self.register_gallery(candidate, label, io).await;
+                }
+                OwnDataOperation::Get { id, .. } | OwnDataOperation::Put { id, .. }
+                    if id == candidate.resource => (),
+                _ => return Err("Unsupported Gallery operation".into()),
+            }
         }
         let app = self.owner.descriptor.namespace();
         match op {
@@ -962,25 +1029,26 @@ mod tests {
     }
     #[cfg(feature = "gallery-owner-review")]
     #[test]
-    fn gallery_is_roster_only_even_for_exact_registration() {
+    fn gallery_is_pinned_to_exact_archive() {
         let mut phone = principal("dev.aicore.gallery", b'a', 12345);
         assert!(OwnDataDescriptor::from_principal(&phone).is_err());
         phone.signer_sha256 = vec!["3866bc43d3dd58bc0cfa9c716a93aaa6f34abdfaa7315a3b924079397d1decfe".into()];
         let descriptor = OwnDataDescriptor::from_principal(&phone).unwrap();
         assert_eq!(descriptor.namespace(), "mygallery");
         assert!(reserved_namespace(descriptor.namespace()));
-        assert!(descriptor.roster_only());
+        assert!(descriptor.is_gallery());
         let id = "account-only-v1:mygallery-images-v1";
-        assert!(!descriptor.permits_resource(id));
-        assert!(!descriptor.registration_allowed(&descriptor.registration(id.into(), "MyGallery".into())));
+        assert!(descriptor.permits_resource(id));
+        assert!(!descriptor.permits_resource("account-only-v1:other"));
+        assert!(descriptor.registration_allowed(&descriptor.registration(id.into(), "MyGallery".into())));
         #[cfg(all(target_os = "linux", feature = "desktop-owned-data"))]
         {
             use crate::service::desktop_own_data_identity::desktop_identity_fixture;
             let identity = desktop_identity_fixture("/usr/bin/mygallery", 0);
             let desktop = OwnDataDescriptor::desktop(&identity);
             assert_eq!(desktop.namespace(), descriptor.namespace());
-            assert!(desktop.roster_only());
-            assert!(!desktop.permits_resource(id));
+            assert!(desktop.is_gallery());
+            assert!(desktop.permits_resource(id));
             assert_ne!(desktop, descriptor);
         }
     }
@@ -1688,5 +1756,41 @@ mod tests {
         if let Err(error) = checked {
             std::panic::resume_unwind(error);
         }
+    }
+}
+
+#[cfg(all(test, target_os="linux", feature="desktop-owned-data", feature="gallery-owner-review"))]
+pub(in crate::service) async fn gallery_fixture(
+    service: CenteralService, account: &str, phone: bool, op: OwnDataOperation,
+) -> Result<Option<Vec<u8>>, String> {
+    struct Live;
+    impl Read for Live {
+        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> { unreachable!() }
+    }
+    impl Write for Live {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> { unreachable!() }
+        fn flush(&mut self) -> std::io::Result<()> { unreachable!() }
+    }
+    impl PasswordsTransport for Live {
+        fn check_live(&mut self) -> std::io::Result<()> { Ok(()) }
+    }
+    let exchange = if phone {
+        open(service, account.into(), LocalPackagePrincipal {
+            package_name: "dev.aicore.gallery".into(),
+            uid: 12345,
+            signer_sha256: vec!["3866bc43d3dd58bc0cfa9c716a93aaa6f34abdfaa7315a3b924079397d1decfe".into()],
+        }).await?
+    } else {
+        let identity = crate::service::desktop_own_data_identity::desktop_identity_fixture("/usr/bin/mygallery", 0);
+        open_desktop(service, &identity).await?
+    };
+    exchange.verify().await?;
+    let reply = exchange.execute(op, &mut Live).await?;
+    exchange.verify().await?;
+    match reply {
+        OwnDataReply::Applied => Ok(Some(vec![])),
+        OwnDataReply::Absent => Ok(None),
+        OwnDataReply::Value(value) => Ok(Some(value)),
+        OwnDataReply::Unknown => Err("Gallery settlement unknown".into()),
     }
 }

@@ -10,7 +10,7 @@ autobins = false
 autoexamples = false
 
 [features]
-# Candidate identity and active roster only. Never grants Gallery storage access.
+# Opt-in pinned MyGallery clients and signed account-only archive. Not enabled in releases.
 gallery-owner-review = []
 # Staged account-owned LAN discovery codec/daemon; no product activation yet.
 lan-discovery = ["dep:mdns-sd", "dep:if-addrs"]

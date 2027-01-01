@@ -129,6 +129,13 @@ impl CenteralService {
         // Actual original OS identity is sampled on the retained JNI thread
         // after all awaits and before the real backend materialization.
         if !live() { return rejected("conditional_target", "original application owner changed"); }
+        #[cfg(feature = "gallery-owner-review")]
+        let gallery = if app == gallery_owner::NAMESPACE {
+            let Some(binding) = self.gallery_binding(&state, &expected.resource).filter(|_| full) else {
+                return rejected("conditional_target", "Gallery binding unavailable");
+            };
+            Some(binding.clone())
+        } else { None };
         let ownership: crate::backend::CompletionOwnership =
             Arc::new(std::sync::Mutex::new(Box::new((state, lifecycle))));
         let backends = self.backends.with_completion_ownership(ownership);
@@ -154,7 +161,15 @@ impl CenteralService {
                 Err(error)=>rejected("storage",&error),
             };
         }
-        match self.materialize_kv_resource_with_backend(&expected.resource,&key,&backends).await {
+        let read = || self.materialize_kv_resource_with_backend(&expected.resource,&key,&backends);
+        #[cfg(feature = "gallery-owner-review")]
+        let result = match gallery {
+            Some(binding) => self.gallery_read(&binding,&expected.resource,&key,&backends).await,
+            None => read().await,
+        };
+        #[cfg(not(feature = "gallery-owner-review"))]
+        let result = read().await;
+        match result {
             Ok(Some(value))=>{
                 if value.len()>centeral_sdk::conditional_kv::MAX_VALUE_BYTES{
                     return rejected("range","full conditional snapshot exceeds value bound");
@@ -182,6 +197,14 @@ impl CenteralService {
         };
         let mut debt_rollback=None;
         let prepared=(||{
+            #[cfg(feature = "gallery-owner-review")]
+            let value = if resource.key.app_id == gallery_owner::NAMESPACE {
+                // State remains locked through allocation of this exact next revision.
+                let counter = previous_kv.unwrap_or(state.next_mutation_sequence)
+                    .checked_add(1).ok_or("Gallery revision exhausted")?;
+                Some(self.gallery_seal(state,resource,&key,value.as_deref().ok_or("Gallery delete refused")?,counter)
+                    .ok_or("Gallery signing unavailable")?)
+            } else { value };
             let block=encode_kv_operation_locked(state,&resource.key,key,value)?;
             if block.len()>MAX_RESOURCE_MUTATION_BYTES{return Err("conditional mutation exceeds replicated bound".into());}
             let mutation_id=allocate_resource_mutation_id(state,&resource.key)?;
@@ -284,6 +307,22 @@ impl CenteralService {
         }
         if Self::ensure_resource_write_locked(&state, resource).is_err() {
             return denied(KvMutationRejection::PermissionDenied);
+        }
+        #[cfg(feature = "gallery-owner-review")]
+        if app == gallery_owner::NAMESPACE {
+            let KvMutation::Put { key, value } = &mutation else { return denied(KvMutationRejection::PermissionDenied) };
+            if !live() { return denied(KvMutationRejection::PermissionDenied); }
+            match self.gallery_prepare(&state, resource, key, value).await {
+                Some(true) => (),
+                Some(false) => {
+                    if !live() || local_integration::own_data::admit(self,&state,app).is_err() {
+                        return denied(KvMutationRejection::PermissionDenied);
+                    }
+                    // Only the own-data client receives Applied. No append or wake.
+                    return response(KvMutationOutcome::Applied { mutation_id: String::new() });
+                }
+                None => return denied(KvMutationRejection::PermissionDenied),
+            }
         }
         if require_empty_history{
             // The actual resource lifecycle lock excludes all local and

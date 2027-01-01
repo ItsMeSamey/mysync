@@ -1,14 +1,23 @@
-//! Offline MyGallery schema 1 policy. No registration or provider hooks.
-//! Inputs model a current approved pair, verified original writers (never relay IDs),
-//! and an atomic snapshot of this exact key. The provider must verify the signed
-//! account, resource, key, revision and bytes and serialize decisions with commits.
-//! Whole-image integrity and cross-record dependencies require separate checks.
+//! MyGallery v1 record validation. The caller supplies the approved pair and
+//! resource incarnation from the current provider session, never the relay.
 
 #[derive(Clone, Copy)]
 pub struct Pair<'a> {
     pub account: &'a str,
     pub phone: &'a str,
     pub desktop: &'a str,
+}
+
+impl Pair<'_> {
+    pub fn wakes(self, local: &str, writer: &str, key: &str) -> bool {
+        (local == self.desktop
+            && writer == self.phone
+            && key.strip_prefix("head.") == Some(self.phone))
+            || (local == self.phone
+                && writer == self.desktop
+                && key.strip_prefix("ack.").and_then(|s| s.split_once('.'))
+                    == Some((self.desktop, self.phone)))
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -168,5 +177,79 @@ pub fn decide<'a>(
             Commit { wake }
         }
         _ => Reject,
+    }
+}
+
+/// Exact account-only Gallery resource and outer KV revision.
+#[derive(Clone, Copy)]
+pub struct Record<'a> {
+    pub pair: Pair<'a>,
+    pub incarnation: &'a str,
+    pub key: &'a str,
+    pub counter: u64,
+    pub writer: &'a str,
+}
+
+impl Record<'_> {
+    fn message(self, value: &[u8]) -> Option<Vec<u8>> {
+        let origin = Origin {
+            account: self.pair.account,
+            device: self.writer,
+        };
+        if self.counter == 0
+            || !id(self.incarnation)
+            || !matches!(
+                decide(
+                    Some(self.pair),
+                    Some(origin),
+                    self.key,
+                    Prior::Absent,
+                    Operation::Put(value)
+                ),
+                Decision::Commit { .. }
+            )
+        {
+            return None;
+        }
+        use sha2::{Digest, Sha256};
+        let mut message =
+            b"MySync\0mygallery\0account-only-v1:mygallery-images-v1\0Ed25519-v1\0".to_vec();
+        // All IDs are canonical 64-byte hex. Only the key varies in length.
+        for field in [
+            self.pair.account,
+            self.pair.phone,
+            self.pair.desktop,
+            self.incarnation,
+            self.writer,
+        ] {
+            message.extend_from_slice(field.as_bytes());
+        }
+        message.extend_from_slice(&self.counter.to_be_bytes());
+        message.extend_from_slice(&(self.key.len() as u16).to_be_bytes());
+        message.extend_from_slice(self.key.as_bytes());
+        message.extend_from_slice(&Sha256::digest(value));
+        Some(message)
+    }
+
+    pub fn seal(self, value: &[u8], sign: impl FnOnce(&[u8]) -> [u8; 64]) -> Option<Vec<u8>> {
+        let signature = sign(&self.message(value)?);
+        let mut envelope = Vec::with_capacity(64 + value.len());
+        envelope.extend_from_slice(&signature);
+        envelope.extend_from_slice(value);
+        Some(envelope)
+    }
+
+    /// Bad signatures are errors, never an absent value.
+    pub fn verify(self, envelope: &[u8]) -> Option<&[u8]> {
+        use ed25519_dalek::{Signature, VerifyingKey};
+        let (signature, value) = envelope.split_first_chunk::<64>()?;
+        let message = self.message(value)?;
+        let mut public = [0; 32];
+        hex::decode_to_slice(self.writer, &mut public).ok()?;
+        VerifyingKey::from_bytes(&public)
+            .ok()?
+            .verify_strict(&message, &Signature::from_bytes(signature))
+            .ok()?;
+        Some(value)
     }
 }

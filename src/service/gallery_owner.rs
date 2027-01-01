@@ -1,4 +1,4 @@
-//! Local identity for roster review only. Neither role can authorize a record.
+//! Pinned local application identities. Identity alone cannot authorize a record.
 //! A typed exchange still needs an approved pair and verified original writers.
 pub(super) const NAMESPACE: &str = "mygallery";
 const PACKAGE: &str = "dev.aicore.gallery";

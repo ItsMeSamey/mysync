@@ -1,7 +1,7 @@
 //! Offline contract only. No device, provider, real media or enrollment.
 //! python3 -B ../mygallery/desktop/fixtures/provider_cases.py > /tmp/gallery.json
 //! GALLERY_CASES=/tmp/gallery.json cargo test --test gallery_policy -- --include-ignored
-#[path = "qualification/gallery_policy.rs"]
+#[path = "../src/service/gallery_record.rs"]
 mod policy;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use policy::{Decision::*, Operation::*, Origin, Pair, Prior, decide};
@@ -30,6 +30,11 @@ fn requires_current_pair_and_verified_prior_before_access() {
         device: &p,
     };
     let key = format!("head.{p}");
+    assert!(pair.wakes(&d, &p, &key));
+    assert!(pair.wakes(&p, &d, &format!("ack.{d}.{p}")));
+    assert!(!pair.wakes(&p, &d, &format!("stored.{d}.{p}")));
+    assert!(!pair.wakes(&d, &p, &format!("head.{p}.extra")));
+    assert!(!pair.wakes(&d, &d, &key));
     let get = |binding, actor, prior| decide(binding, actor, &key, prior, Get);
     assert_eq!(get(Some(pair), Some(desktop), Prior::Absent), Absent);
     assert_eq!(get(None, Some(phone), Prior::Absent), Reject);
@@ -234,4 +239,107 @@ fn gallery_vectors() {
         assert_eq!(json!(wake), event["wake"], "case {i}");
         assert_eq!(state(rows.get(key)), event["after"], "case {i}");
     }
+}
+
+#[test]
+fn receipt_requires_exact_desktop_signature_even_after_relay() {
+    use ed25519_dalek::{Signer, SigningKey};
+    use policy::Record;
+    let phone = SigningKey::from_bytes(&[3; 32]);
+    let desktop = SigningKey::from_bytes(&[4; 32]);
+    let p = hex::encode(phone.verifying_key().as_bytes());
+    let d = hex::encode(desktop.verifying_key().as_bytes());
+    let pair = Pair {
+        account: &"a".repeat(64),
+        phone: &p,
+        desktop: &d,
+    };
+    let hash = "b".repeat(64);
+    let key = format!("stored.{d}.{hash}");
+    let value = format!("1 {hash} 7");
+    let record = Record {
+        pair,
+        incarnation: &"c".repeat(64),
+        key: &key,
+        counter: 7,
+        writer: &d,
+    };
+    let signed = record
+        .seal(value.as_bytes(), |m| desktop.sign(m).to_bytes())
+        .unwrap();
+    assert_eq!(record.verify(&signed), Some(value.as_bytes()));
+    let forged = record
+        .seal(value.as_bytes(), |m| phone.sign(m).to_bytes())
+        .unwrap();
+    assert!(record.verify(&forged).is_none());
+    for wrong in [
+        Record {
+            counter: 8,
+            ..record
+        },
+        Record {
+            incarnation: &"d".repeat(64),
+            ..record
+        },
+        Record {
+            pair: Pair {
+                account: &"e".repeat(64),
+                ..pair
+            },
+            ..record
+        },
+        Record {
+            pair: Pair {
+                phone: &"f".repeat(64),
+                ..pair
+            },
+            ..record
+        },
+        Record {
+            writer: &p,
+            ..record
+        },
+        Record {
+            key: &format!("image.{p}.0"),
+            ..record
+        },
+    ] {
+        assert!(wrong.verify(&signed).is_none());
+    }
+    assert!(record.verify(&signed[..63]).is_none());
+    let mut altered = signed;
+    *altered.last_mut().unwrap() = b'8';
+    assert!(record.verify(&altered).is_none());
+}
+
+#[test]
+fn signed_parts_cannot_move_between_slots() {
+    use ed25519_dalek::{Signer, SigningKey};
+    use policy::Record;
+    let phone = SigningKey::from_bytes(&[8; 32]);
+    let p = hex::encode(phone.verifying_key().as_bytes());
+    let pair = Pair {
+        account: &"a".repeat(64),
+        phone: &p,
+        desktop: &"d".repeat(64),
+    };
+    let prefix = format!("part.{}", "f".repeat(64));
+    let record = Record {
+        pair,
+        incarnation: &"b".repeat(64),
+        key: &format!("{prefix}.0"),
+        counter: 1,
+        writer: &p,
+    };
+    let part = vec![7; 1 << 20];
+    let signed = record.seal(&part, |m| phone.sign(m).to_bytes()).unwrap();
+    assert_eq!(record.verify(&signed).unwrap().len(), part.len());
+    assert!(
+        Record {
+            key: &format!("{prefix}.1"),
+            ..record
+        }
+        .verify(&signed)
+        .is_none()
+    );
 }

@@ -1120,8 +1120,8 @@ impl Swarm {
         }
     }
 
-    #[cfg(all(feature = "lan-discovery", any(target_os = "linux", target_os = "android")))]
-    pub(crate) fn sign_lan_discovery(&self, message: &[u8]) -> [u8; 64] {
+    #[cfg(any(feature = "gallery-owner-review", all(feature = "lan-discovery", any(target_os = "linux", target_os = "android"))))]
+    pub(crate) fn sign_device_message(&self, message: &[u8]) -> [u8; 64] {
         use ed25519_dalek::{Signer, SigningKey};
         let owned = self.handle.key_pair();
         let seed: [u8; 32] = owned.secret_key[..32].try_into().expect("fixed owned transport seed");

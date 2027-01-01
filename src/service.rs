@@ -2,6 +2,10 @@
 mod conditional_kv;
 #[cfg(feature = "gallery-owner-review")]
 mod gallery_owner;
+#[cfg(feature = "gallery-owner-review")]
+mod gallery_record;
+#[cfg(feature = "gallery-owner-review")]
+mod gallery_exchange;
 #[cfg(all(target_os="linux",feature="desktop-owned-data"))]
 mod desktop_own_data_identity;
 #[cfg(any(all(target_os="linux",feature="desktop-owned-data"),all(any(target_os="linux",target_os="android"),feature="android-owned-data")))]
@@ -3441,6 +3445,9 @@ impl SessionWriteGeneration {
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct ServiceState {
+    #[cfg(feature = "gallery-owner-review")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    gallery_binding: Option<gallery_exchange::Binding>,
     #[serde(skip)]
     session_write_generation: Option<SessionWriteGeneration>,
     #[serde(default)]
@@ -12080,7 +12087,8 @@ impl CenteralService {
                     return;
                 }
                 let counter = operation.revision.counter;
-                if self.local_integrations.resource_wake.has_interest(&resource.key)
+                if (cfg!(feature = "gallery-owner-review") && resource.key.app_id == "mygallery")
+                    || self.local_integrations.resource_wake.has_interest(&resource.key)
                     || local_integration::resource_wake::control_head_candidate(&resource, &operation) {
                     incoming_wake_op = Some(operation);
                 }
@@ -12289,6 +12297,12 @@ impl CenteralService {
         // encrypted registry when durable metadata is already up to date.
         if core_already_applied && clocks_current && resource_was_present_initially && missing_owner.is_none() {
             return;
+        }
+
+        #[cfg(feature = "gallery-owner-review")]
+        if canonical_resource.key.app_id == gallery_owner::NAMESPACE && !core_already_applied {
+            let Some(op) = incoming_wake_op.as_ref() else { return };
+            if !self.gallery_accepts(&canonical_resource, op).await { return; }
         }
 
         let resource_wake = if !core_already_applied && resource_was_present_initially {
@@ -29924,6 +29938,8 @@ mod tests {
     include!("service/bettermail_framed_context_tests.rs");
     #[cfg(all(target_os = "linux", feature = "desktop-provider-owner"))]
     include!("service/direct_sender_pair_tests.rs");
+    #[cfg(all(target_os="linux",feature="desktop-owned-data",feature="gallery-owner-review"))]
+    include!("service/gallery_pair_tests.rs");
     #[cfg(all(target_os = "linux", feature = "desktop-provider-owner"))]
     include!("service/direct_sender_cli_tests.rs");
     include!("service/enrollment_control_v1_tests.rs");

@@ -740,7 +740,7 @@ impl State {
             issued,
             port,
             &addresses,
-            |message| network.sign_lan_discovery(message),
+            |message| network.sign_device_message(message),
         )
         .ok_or("LAN record signing unavailable")?;
         if platform_fence.as_ref().is_some_and(|f| f.closed()) {

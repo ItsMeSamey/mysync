@@ -173,6 +173,15 @@ impl Registry {
         if self.closed.load(Ordering::Acquire) || !current_remote_writer(state, &writer) {
             return Captured(Vec::new(), writer);
         }
+        #[cfg(feature = "gallery-owner-review")]
+        if resource.key.app_id == gallery_owner::NAMESPACE {
+            let Some(pair) = state.gallery_binding.as_ref().and_then(|b| b.current(state, resource)) else {
+                return Captured(Vec::new(), writer);
+            };
+            if !pair.wakes(&state.current_device_id, &writer, key) {
+                return Captured(Vec::new(), writer);
+            }
+        }
         let Ok(interests) = self.interests.lock() else { return Captured(Vec::new(), writer); };
         Captured(interests.iter().filter_map(Weak::upgrade)
             .filter(|i| i.matches(state, resource) && match i.filter { WakeFilter::Any => true, WakeFilter::WriterSlot => key == writer, WakeFilter::ControlHead => control_head_key(resource, key, &writer) }).map(|i| Arc::downgrade(&i)).collect(), writer)

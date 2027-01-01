@@ -198,6 +198,10 @@ class MySyncClient(context: Context, val identity: Identity, private val trust: 
     fun mailSessionPeer(id:String,timeoutMillis:Long=5000):Call<ByteArray> =
         mailExchange(MailFrame.sessionPeer(id),timeoutMillis){it}
 
+    /** Read-only family evidence for this pass. Does not create or register a resource. */
+    fun describeResource(resource: String, timeoutMillis: Long = 5000): Call<OwnerDescription> =
+        exchange(frame(8, resource(resource)), timeoutMillis) { decodeDescription(it, resource) }
+
     fun register(resource: String, label: String, timeoutMillis: Long = 5000): Call<Unit> =
         exchange(frame(1, resource(resource), textBytes(label, 128)), timeoutMillis) {}
     fun get(resource: String, key: String, timeoutMillis: Long = 5000): Call<ByteArray> =

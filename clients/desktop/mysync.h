@@ -42,6 +42,11 @@ size_t mysync_v1_roster_len(const mysync_roster *);
 mysync_status mysync_v1_roster_id(const mysync_roster *, size_t, uint8_t id[64]);
 void mysync_v1_roster_free(mysync_roster *);
 mysync_status mysync_v1_resource_register(const mysync_client *, mysync_cancel *, mysync_slice, mysync_slice);
+/* Read-only, before registration. OK returns a provider-issued ODR1 value
+ * (at most 768 bytes). Validate its fields against the expected owner and
+ * resource on this client generation. Never substitute a KV value or cache.
+ * Release successful output with mysync_v1_buffer_free. */
+mysync_status mysync_v1_resource_describe(const mysync_client *, mysync_cancel *, mysync_slice, mysync_buffer **);
 mysync_status mysync_v1_resource_get(const mysync_client *, mysync_cancel *, mysync_slice, mysync_slice, mysync_buffer **);
 mysync_status mysync_v1_resource_put(const mysync_client *, mysync_cancel *, mysync_slice, mysync_slice, mysync_slice);
 mysync_status mysync_v1_resource_delete(const mysync_client *, mysync_cancel *, mysync_slice, mysync_slice);

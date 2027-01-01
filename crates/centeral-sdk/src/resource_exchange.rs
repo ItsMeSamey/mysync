@@ -150,6 +150,7 @@ pub enum OwnDataOperation {
         id: String,
         value: Vec<u8>,
     },
+    Describe { id: String },
     Roster,
 }
 
@@ -163,6 +164,7 @@ pub enum OwnDataOperationRef<'a> {
     Delete { id: &'a str, key: &'a str },
     Seal { id: &'a str, value: &'a [u8] },
     Open { id: &'a str, value: &'a [u8] },
+    Describe { id: &'a str },
     Roster,
 }
 
@@ -196,7 +198,7 @@ impl OwnDataOperation {
             .read_exact(&mut op)
             .map_err(|_| "Own-data frame incomplete")?;
         if op[0] == 7 { return Ok(Self::Roster); }
-        if !(1..=6).contains(&op[0]) {
+        if !(1..=8).contains(&op[0]) {
             return Err("Own-data operation unavailable");
         }
         let short = string(input, 128)?;
@@ -235,6 +237,7 @@ impl OwnDataOperation {
                 id,
                 value: bytes(input, MAX_VALUE_BYTES, true)?,
             },
+            8 => Self::Describe { id },
             _ => unreachable!(),
         })
     }
@@ -268,6 +271,7 @@ impl OwnDataOperation{
             Self::Delete{id,key}=>OwnDataOperationRef::Delete{id,key},
             Self::Seal{id,value}=>OwnDataOperationRef::Seal{id,value},
             Self::Open{id,value}=>OwnDataOperationRef::Open{id,value},
+            Self::Describe{id}=>OwnDataOperationRef::Describe{id},
             Self::Roster=>OwnDataOperationRef::Roster,
         }
     }
@@ -287,6 +291,7 @@ impl OwnDataOperationRef<'_>{
             Self::Delete{id,key}=>(4,id,Some((key.as_bytes(),MAX_KEY_BYTES)),None),
             Self::Seal{id,value}=>(5,id,None,Some(value)),
             Self::Open{id,value}=>(6,id,None,Some(value)),
+            Self::Describe{id}=>(8,id,None,None),
             Self::Roster=>{output.write_all(&1u32.to_be_bytes()).and_then(|_|output.write_all(&[7])).and_then(|_|output.flush()).map_err(closed)?;return Ok(());}
         };
         let short=id.strip_prefix(ACCOUNT_ONLY_RESOURCE_ID_PREFIX).ok_or("Own-data resource invalid")?;
@@ -425,6 +430,14 @@ mod tests{
         let mut roster=Vec::new();OwnDataOperationRef::Roster.write(&mut roster).unwrap();
         assert_eq!(roster,[0,0,0,1,7]);
         assert_eq!(read_operation(&mut roster.as_slice()).unwrap(),OwnDataOperation::Roster);
+        let describe = OwnDataOperation::Describe { id: resource_id("mycal-v1").unwrap() };
+        let mut wire = Vec::new();
+        describe.write(&mut wire).unwrap();
+        assert_eq!(wire, b"\0\0\0\r\x08\0\0\0\x08mycal-v1");
+        assert_eq!(read_operation(&mut wire.as_slice()).unwrap(), describe);
+        wire[3] += 1;
+        wire.push(0);
+        assert!(read_operation(&mut wire.as_slice()).is_err());
         assert!(read_operation(&mut &[0,0,0,2,7,0][..]).is_err());
     }
     #[test]

@@ -45,6 +45,12 @@ A new pass may inspect a new epoch after the app reconciles state. Do not silent
 retry or re-open a request across epoch changes. Android ORE2 has no ORE1 fallback. Call ordering is not guaranteed for concurrently submitted requests;
 chain dependent operations by their results.
 
+For a verified cross-platform family call `describeResource(resource)` on this
+same client before registering. Compare the returned family with the expected
+application family. ODR1 discovery is read-only and works before registration.
+A successful registration alone cannot prove family membership. Stop the pass
+if discovery fails or returns a different family. Never cache descriptions.
+
 register/delete/put return Ok(Unit) when applied. get returns Ok(ByteArray),
 including an empty value, or Absent only when absent. seal/open return opaque
 bytes; roster returns sorted active 64-character IDs, including local exactly

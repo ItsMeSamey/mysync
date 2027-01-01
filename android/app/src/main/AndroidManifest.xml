@@ -6,7 +6,7 @@
         <package android:name="${centeralSyncPackage}" />
         <package android:name="dev.mykb" />
         <package android:name="dev.mypass" />
-        <package android:name="dev.mycal" />
+        <package android:name="app.itsmesamey.mycal" />
         <package android:name="dev.myfm" />
         <package android:name="app.smallthingz.control" />
         <package android:name="app.smallthingz.bettermail" />

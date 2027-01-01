@@ -393,7 +393,11 @@ fn request(
     // Once the request starts, even a cancellation or broken reply cannot
     // establish that a write was not committed. Never retry automatically.
     op.write(&mut stream).map_err(|_| Status::Unknown)?;
-    let reply = complete_reply(&mut stream);
+    let reply = if matches!(op, OwnDataOperationRef::Describe { .. }) {
+        complete_reply_bounded(&mut stream, 768)
+    } else {
+        complete_reply(&mut stream)
+    };
     Ok(if call.check().is_err() {
         Reply::Unknown
     } else {
@@ -401,7 +405,10 @@ fn request(
     })
 }
 fn complete_reply(stream: &mut DeadlineStream) -> Reply {
-    let reply = wire::read_reply(stream);
+    complete_reply_bounded(stream, MAX_VALUE_BYTES)
+}
+fn complete_reply_bounded(stream: &mut DeadlineStream, max: usize) -> Reply {
+    let reply = wire::read_reply_bounded(stream, max);
     if reply == Reply::Unknown {
         return reply;
     }
@@ -648,6 +655,35 @@ pub unsafe extern "C" fn mysync_v1_resource_register(
     })
 }
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn mysync_v1_resource_describe(
+    client: *const MysyncClient,
+    cancel: *mut MysyncCancel,
+    id: MysyncSlice,
+    out: *mut *mut MysyncBuffer,
+) -> i32 {
+    ffi(|| {
+        if out.is_null() {
+            return Status::Invalid;
+        }
+        unsafe {
+            *out = ptr::null_mut();
+        }
+        let client = require_client!(client);
+        let id = get_or_return!(unsafe { resource(id) });
+        let call = get_or_return!(Call::new(unsafe { cancel.as_ref() }));
+        let reply = get_or_return!(request(
+            client,
+            &call,
+            OwnDataOperationRef::Describe { id: &id }
+        ));
+        // Clients decode the body and must verify their expected family and scope.
+        if matches!(&reply, Reply::Value(value) if !value.starts_with(b"ODR1")) {
+            return Status::Unknown;
+        }
+        unsafe { value_result(reply, out, false) }
+    })
+}
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn mysync_v1_resource_get(
     client: *const MysyncClient,
     cancel: *mut MysyncCancel,
@@ -889,6 +925,68 @@ mod tests {
             path,
             identity: identity(),
         }
+    }
+
+    #[test]
+    fn describe_uses_live_owner_without_registration_or_kv() {
+        let root = tempfile::tempdir().unwrap();
+        let (path, listener) = listener(root.path());
+        let mut description =
+            b"ODR1\x01\0\0\0\x01\0\x14app.itsmesamey.mycal\0\x04test\x01".to_vec();
+        description.extend([b's'; 32]);
+        description.extend(b"\x08mycal-v1\0");
+        let replies = [
+            Reply::Value(description.clone()),
+            Reply::Rejected,
+            Reply::Absent,
+            Reply::Value(b"other".to_vec()),
+            Reply::Value([b"ODR1".as_slice(), &[0; 765]].concat()),
+        ];
+        let actor = thread::spawn(move || {
+            let id = identity();
+            for reply in replies {
+                let mut stream = accept(&listener, &id);
+                assert!(
+                    wire::read_confirmation(&mut stream, wire::ORDINARY_OWN_DATA, &id.account)
+                        .unwrap()
+                );
+                assert_eq!(
+                    wire::read_operation(&mut stream).unwrap(),
+                    OwnDataOperation::Describe {
+                        id: "account-only-v1:mycal-v1".into()
+                    }
+                );
+                let mut frame = Vec::new();
+                wire::write_reply(&mut frame, &reply).unwrap();
+                stream.write_all(&frame).unwrap();
+            }
+        });
+        let client = session(path);
+        let resource = b"mycal-v1";
+        let id = MysyncSlice {
+            data: resource.as_ptr(),
+            len: resource.len(),
+        };
+        for status in [
+            Status::Ok,
+            Status::Rejected,
+            Status::Unknown,
+            Status::Unknown,
+            Status::Unknown,
+        ] {
+            let mut out = ptr::dangling_mut();
+            let result =
+                unsafe { mysync_v1_resource_describe(&client, ptr::null_mut(), id, &mut out) };
+            assert_eq!(result, status as i32);
+            if status == Status::Ok {
+                assert!(!out.is_null());
+                assert_eq!(unsafe { &(*out).0 }, &description);
+                unsafe { mysync_v1_buffer_free(out) };
+            } else {
+                assert!(out.is_null());
+            }
+        }
+        actor.join().unwrap();
     }
 
     #[test]

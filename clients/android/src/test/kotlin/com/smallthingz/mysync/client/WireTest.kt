@@ -18,6 +18,68 @@ class WireTest {
     }
     private fun value(data: ByteArray) = ByteBuffer.allocate(5 + data.size)
         .put(2).putInt(data.size).put(data).array()
+    @Test fun discoveryUsesOneResourceFieldAndOnlyAcceptsBoundedValues() {
+        val bytes = description(false)
+        val (answer, wire) = invoke(8, value(bytes))
+        assertTrue(answer is Result.Ok && bytes.contentEquals(answer.value))
+        val body = byteArrayOf(8, 0, 0, 0, 7) + "example".toByteArray()
+        assertArrayEquals(byteArrayOf(2) + id.account.toByteArray() + id.epoch.toByteArray()
+            + ByteBuffer.allocate(4).putInt(body.size).array() + body, wire)
+        assertSame(Result.Rejected, invoke(8, byteArrayOf(0)).first)
+        for (invalid in listOf(byteArrayOf(1), byteArrayOf(3), value(ByteArray(769))))
+            assertThrows(IOException::class.java) { invoke(8, invalid) }
+    }
+
+    // Mirrors MyCal desktop's ODR1 fixture before and after registration.
+    private fun description(registered: Boolean): ByteArray {
+        val out = ByteArrayOutputStream()
+        DataOutputStream(out).use {
+            it.writeBytes("ODR1")
+            it.writeByte(1)
+            it.writeInt(1)
+            it.writeShort(20)
+            it.writeBytes("app.itsmesamey.mycal")
+            it.writeShort(4)
+            it.writeBytes("test")
+            it.writeByte(1)
+            it.writeBytes("s".repeat(32))
+            it.writeByte(8)
+            it.writeBytes("mycal-v1")
+            it.writeBoolean(registered)
+            if (registered) {
+                it.writeBytes("k".repeat(32))
+                it.writeShort(3)
+                it.writeBytes("rev")
+            }
+        }
+        return out.toByteArray()
+    }
+
+    @Test fun validatesOwnerEvidenceBeforeAndAfterRegistration() {
+        for (registered in listOf(false, true)) {
+            val raw = description(registered)
+            val evidence = decodeDescription(raw, "mycal-v1")
+            assertEquals("app.itsmesamey.mycal", evidence.family)
+            assertEquals("test", evidence.namespace)
+            assertEquals("mycal-v1", evidence.resourceId)
+            assertArrayEquals("s".repeat(32).toByteArray(), evidence.bindingSha256)
+            if (registered) {
+                val entry = checkNotNull(evidence.registration)
+                assertArrayEquals("k".repeat(32).toByteArray(), entry.publicKey)
+                assertEquals("rev", entry.revision)
+            } else assertNull(evidence.registration)
+            fun reject(bytes: ByteArray) {
+                assertThrows(IOException::class.java) { decodeDescription(bytes, "mycal-v1") }
+            }
+            for (n in raw.indices) reject(raw.copyOf(n))
+            for ((index, value) in listOf(0 to 0, 4 to 0, 5 to 1, 8 to 2, 8 to 33,
+                33 to 47, 37 to 0, 70 to 9, 71 to 97, 79 to 2))
+                reject(raw.copyOf().also { it[index] = value.toByte() })
+            reject(raw + byteArrayOf(0))
+            if (registered) reject(raw.copyOf().also { it[it.lastIndex] = -1 })
+            assertThrows(IOException::class.java) { decodeDescription(raw, "other") }
+        }
+    }
     @Test fun exactFrameAndEmptyValue() {
         val (result, out) = invoke(2, value(byteArrayOf()))
         assertTrue(result is Result.Ok && result.value.isEmpty())

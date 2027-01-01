@@ -88,3 +88,19 @@ actual_public_abi_real_provider_uds_generation_and_raw_spoof and
 actual_encrypted_remote_new_winner_pulses_only_current_subscription. The
 second test uses an actual private enrolled encrypted pair; no production
 account, user resource, prior pairing, or phone is used.
+
+## Calendar owner discovery
+
+The service admits the suite-signed Android package `app.itsmesamey.mycal` and the verified root installation at `/usr/bin/MyCal` as the same owner. The only resource for this family is the account-private KeyValue `mycal-v1`, labelled `MyCal`. The desktop application ID is `itsmesamey.mycal`. Names supplied by a client cannot establish this identity.
+
+Operation 8 carries a single length-prefixed resource name. It reads the current owner without creating a registration. Reject other families or scopes, ambiguous registrations and stale callers. An older service can reject this operation. Clients must keep the calendar local in that case.
+
+The Value response is at most 768 bytes. Integers are unsigned and big-endian. Fields in order are
+
+- ASCII `ODR1`, scope byte 1, 32-bit capability mask 1 for verified family
+- Family and namespace, each with a 16-bit byte length
+- Binding type byte 1 and 32 raw bytes of the verified owner digest
+- Resource name with an 8-bit length
+- Registration flag 0 or 1. If set, append the 32-byte public key, a 16-bit revision length and the UTF-8 revision (1 to 256 bytes)
+
+The response is valid for the current connection identity. It conveys no grant. Recheck on every sync pass.

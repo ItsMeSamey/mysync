@@ -16,8 +16,8 @@ const OWNER_MARKER: &str = "centeral.owner_binding_v1";
 const WIKIDICT_NAMESPACE: &str = "app.smallthingz.dict";
 const WIKIDICT_RESOURCE: &str = "account-only-v1:learning-v1";
 const WIKIDICT_SIGNER: &str = "3866bc43d3dd58bc0cfa9c716a93aaa6f34abdfaa7315a3b924079397d1decfe";
-const MYCAL_PACKAGE: &str = "dev.mycal";
-const MYCAL_SIGNER: &str = "f4a8e56a4ddce7b46ab34c757c3e1e7e4c6e1ffd97c2d437a6bd447096ae4aab";
+const MYCAL_PACKAGE: &str = "app.itsmesamey.mycal";
+const MYCAL_SIGNER: &str = "3866bc43d3dd58bc0cfa9c716a93aaa6f34abdfaa7315a3b924079397d1decfe";
 const MYCAL_RESOURCE: &str = "account-only-v1:mycal-v1";
 const MYCAL_LABEL: &str = "MyCal";
 const CONTROL_NAMESPACE:&str="app.smallthingz.control";
@@ -300,6 +300,7 @@ impl OwnDataDescriptor {
     #[cfg(test)]
     pub(super) fn request(&self, op: OwnDataOperation) -> Request {
         match op {
+            OwnDataOperation::Describe { .. } => panic!("Owner evidence has no generic IPC request"),
             OwnDataOperation::Roster => Request::ListAppDataDevices,
             OwnDataOperation::Register { id, label } => {
                 Request::RegisterResource(self.registration(id, label))
@@ -685,6 +686,56 @@ impl OwnDataExchange {
         resource_exchange::write_reply(io,&reply)?;
         Ok(())
     }
+    // ODR1 is a read-only snapshot of the admitted owner. No app-supplied
+    // value or registration can turn an ordinary caller into a family.
+    fn describe(&self, state: &ServiceState, id: &str) -> Result<OwnDataReply, &'static str> {
+        let owner = &self.owner.descriptor;
+        if !owner.is_mycal() || id != MYCAL_RESOURCE {
+            return Err("Verified owner family unavailable");
+        }
+        let short = id
+            .strip_prefix(ACCOUNT_ONLY_RESOURCE_ID_PREFIX)
+            .ok_or("Invalid scope")?;
+        let registration = self
+            .service
+            .app_registration_binding(state, owner.namespace())
+            .map_err(|_| "Own-data registration changed")?;
+        let mut records = state
+            .resources
+            .iter()
+            .filter(|r| r.key.app_id == owner.namespace());
+        let mut value = Vec::with_capacity(192);
+        value.extend_from_slice(b"ODR1");
+        value.push(1); // account-only
+        value.extend_from_slice(&1u32.to_be_bytes()); // verified family
+        for field in [owner.package.as_str(), owner.namespace()] {
+            value.extend_from_slice(&(field.len() as u16).to_be_bytes());
+            value.extend_from_slice(field.as_bytes());
+        }
+        let mut digest = [0; 32];
+        hex::decode_to_slice(&owner.binding, &mut digest).map_err(|_| "Invalid owner binding")?;
+        value.push(1);
+        value.extend_from_slice(&digest);
+        value.push(short.len() as u8);
+        value.extend_from_slice(short.as_bytes());
+        match (registration, records.next(), records.next()) {
+            (None, None, None) => value.push(0),
+            (Some(binding), Some(record), None) if owner.owns_resource(state, record) => {
+                let revision = binding.registration_revision.as_bytes();
+                if !(1..=256).contains(&revision.len()) {
+                    return Err("Invalid registration revision");
+                }
+                hex::decode_to_slice(&record.public_key, &mut digest).map_err(|_| "Invalid resource key")?;
+                value.push(1);
+                value.extend_from_slice(&digest);
+                value.extend_from_slice(&(revision.len() as u16).to_be_bytes());
+                value.extend_from_slice(revision);
+            }
+            _ => return Err("Ambiguous resource registration"),
+        }
+        Ok(OwnDataReply::Value(value))
+    }
+
     async fn execute(
         &self,
         op: OwnDataOperation,
@@ -692,6 +743,12 @@ impl OwnDataExchange {
     ) -> Result<OwnDataReply, String> {
         let app = self.owner.descriptor.namespace();
         match op {
+            OwnDataOperation::Describe { id } => {
+                let state = self.service.state.lock().await;
+                let _admission = admit(&self.service, &state, app)?;
+                io.check_live().map_err(|_| "Owner description cancelled")?;
+                Ok(self.describe(&state, &id)?)
+            }
             OwnDataOperation::Roster => {
                 let state = self.service.state.lock().await;
                 let _admission = admit(&self.service, &state, app)?;
@@ -930,19 +987,148 @@ mod tests {
         assert!(!descriptor.registration_allowed(&descriptor.registration("account-only-v1:other".into(), "Learning".into())));
         assert!(!descriptor.registration_allowed(&descriptor.registration(WIKIDICT_RESOURCE.into(), "Other".into())));
     }
+    #[cfg(all(target_os = "linux", feature = "desktop-owned-data"))]
+    mod live {
+        use super::*;
+        pub(super) struct Live;
+        impl Read for Live {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                unreachable!()
+            }
+        }
+        impl Write for Live {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                unreachable!()
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                unreachable!()
+            }
+        }
+        impl PasswordsTransport for Live {
+            fn check_live(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+    }
+    #[cfg(all(target_os = "linux", feature = "desktop-owned-data"))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn mycal_android_and_linux_actors_share_one_private_store() {
+        use crate::service::desktop_own_data_identity::mycal_identity_fixture;
+        use futures::FutureExt;
+        use live::Live;
+        use std::panic::AssertUnwindSafe;
+
+        let directory = tempfile::tempdir().unwrap();
+        let service =
+            CenteralService::open_with_state_key(directory.path().join("state"), Some([7; 32])).unwrap();
+        let checked = AssertUnwindSafe(async {
+            let account = "a".repeat(64);
+            let local = "b".repeat(64);
+            service.set_local_public_key(account.clone()).await.unwrap();
+            {
+                let mut state = service.state.lock().await;
+                state.current_device_id = local.clone();
+                state.devices = vec![DeviceRecord {
+                    id: local.clone(),
+                    name: "Test".into(),
+                    platform: "test".into(),
+                    added_at: 1,
+                    last_seen_at: 1,
+                    current: true,
+                    revoked: false,
+                }];
+                service.persist(&state).unwrap();
+            }
+            let mut app = principal(MYCAL_PACKAGE, b'a', 12345);
+            app.signer_sha256 = vec![MYCAL_SIGNER.into()];
+            let phone = open(service.clone(), account, app).await.unwrap();
+            let installed = mycal_identity_fixture("/usr/bin/MyCal", 0);
+            let describe = || OwnDataOperation::Describe { id: MYCAL_RESOURCE.into() };
+            let mut expected = b"ODR1\x01\0\0\0\x01\0\x14app.itsmesamey.mycal\0\x4downed-app-v1:".to_vec();
+            expected.extend_from_slice(b"083911f338119dad5ea76e1d7969f438aa461eebe50b4526c507f8d57829a38d\x01");
+            expected.extend_from_slice(&hex::decode("368b60d04bde291060365f5639d13450aba7ff0d9bd4a728e85c03ded415df3f").unwrap());
+            expected.extend_from_slice(b"\x08mycal-v1\0");
+            let copy = open_desktop(service.clone(), &mycal_identity_fixture("/opt/MyCal", 0)).await.unwrap();
+            assert!(copy.execute(describe(), &mut Live).await.is_err());
+            let wrong = OwnDataOperation::Describe { id: "account-only-v1:other".into() };
+            assert!(phone.execute(wrong, &mut Live).await.is_err());
+            assert!(matches!(phone.execute(describe(), &mut Live).await.unwrap(), OwnDataReply::Value(v) if v == expected));
+            assert!(service.state.lock().await.resources.is_empty());
+            let register = || OwnDataOperation::Register {
+                id: MYCAL_RESOURCE.into(),
+                label: "MyCal".into(),
+            };
+            let put = |value| OwnDataOperation::Put {
+                id: MYCAL_RESOURCE.into(),
+                key: format!("head/{local}"),
+                value,
+            };
+            let get = || OwnDataOperation::Get {
+                id: MYCAL_RESOURCE.into(),
+                key: format!("head/{local}"),
+            };
+
+            assert!(matches!(
+                phone.execute(register(), &mut Live).await.unwrap(),
+                OwnDataReply::Applied
+            ));
+            assert!(matches!(
+                phone.execute(put(b"[]".to_vec()), &mut Live).await.unwrap(),
+                OwnDataReply::Applied
+            ));
+            let linux = open_desktop(service.clone(), &installed).await.unwrap();
+            {
+                let state = service.state.lock().await;
+                let record = &state.resources[0];
+                let revision = &state.account_entity_revisions.apps[&record.key.app_id];
+                *expected.last_mut().unwrap() = 1;
+                expected.extend_from_slice(&hex::decode(&record.public_key).unwrap());
+                expected.extend_from_slice(&(revision.len() as u16).to_be_bytes());
+                expected.extend_from_slice(revision.as_bytes());
+            }
+            for actor in [&phone, &linux] {
+                assert!(matches!(actor.execute(describe(), &mut Live).await.unwrap(), OwnDataReply::Value(v) if v == expected));
+            }
+            assert!(matches!(
+                linux.execute(register(), &mut Live).await.unwrap(),
+                OwnDataReply::Applied
+            ));
+            assert!(
+                matches!(linux.execute(get(), &mut Live).await.unwrap(), OwnDataReply::Value(v) if v == b"[]")
+            );
+            let head = format!(r#"["{}"]"#, "c".repeat(64)).into_bytes();
+            assert!(matches!(
+                linux.execute(put(head.clone()), &mut Live).await.unwrap(),
+                OwnDataReply::Applied
+            ));
+            assert!(
+                matches!(phone.execute(get(), &mut Live).await.unwrap(), OwnDataReply::Value(v) if v == head)
+            );
+            let state = service.state.lock().await;
+            assert_eq!(state.apps.len(), 1);
+            assert_eq!(state.resources.len(), 1);
+        })
+        .catch_unwind()
+        .await;
+        service.local_integrations.shutdown().await.unwrap();
+        service.controlled.stop();
+        service.relay_tasks.close();
+        service.pairing_invite_tasks.close();
+        service.controlled.join().await;
+        service.relay_tasks.shutdown().await;
+        service.pairing_invite_tasks.shutdown().await;
+        service.backends.shutdown().await.unwrap();
+        if let Err(error) = checked {
+            std::panic::resume_unwind(error);
+        }
+    }
     #[cfg(all(target_os="linux",feature="desktop-owned-data"))]
     #[tokio::test(flavor="multi_thread",worker_threads=4)]
     #[ignore="actual canonical WikiDict executable and exact DSO in owned private namespace"]
     async fn actual_canonical_wikidict_historical_resource_continuity(){
         use futures::FutureExt;
         use std::{panic::AssertUnwindSafe,process::Command};
-        struct Live;
-        impl Read for Live{fn read(&mut self,_:&mut[u8])->std::io::Result<usize>{unreachable!()}}
-        impl Write for Live{
-            fn write(&mut self,_:&[u8])->std::io::Result<usize>{unreachable!()}
-            fn flush(&mut self)->std::io::Result<()>{unreachable!()}
-        }
-        impl PasswordsTransport for Live{fn check_live(&mut self)->std::io::Result<()>{Ok(())}}
+        use live::Live;
         let directory=tempfile::tempdir().unwrap();
         let service=CenteralService::open_with_state_key(directory.path().join("state"),Some([7;32])).unwrap();
         let checked=AssertUnwindSafe(async{

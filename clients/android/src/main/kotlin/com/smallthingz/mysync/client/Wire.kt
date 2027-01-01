@@ -78,7 +78,8 @@ internal fun request(input: DataInputStream, output: DataOutputStream, expected:
                      frame: ByteArray, beforeEffect: () -> Boolean): Result<ByteArray> {
     val op = frame[0].toInt()
     return requestMode(input, output, expected, 2, frame, beforeEffect,
-        op in listOf(1, 3, 4), op in listOf(2, 5, 6, 7), op == 2, MAX_VALUE)
+        op in listOf(1, 3, 4), op in listOf(2, 5, 6, 7, 8), op == 2,
+        if (op == 8) MAX_DESCRIPTION else MAX_VALUE)
 }
 
 /** Internal shared one-shot framing. Public callers only see typed adapters,

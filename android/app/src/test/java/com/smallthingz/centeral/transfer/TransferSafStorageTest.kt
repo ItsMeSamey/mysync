@@ -51,6 +51,7 @@ class TransferSafStorageTest {
         context = object : ContextWrapper(app) {
             override fun getApplicationContext(): Context = this
             override fun getNoBackupFilesDir(): File = File(owned, "private").also { it.mkdirs() }
+            override fun getExternalFilesDir(type: String?): File = File(owned, "external").also { it.mkdirs() }
         }
         provider = Documents(File(owned, "documents").also { it.mkdir() })
         provider.attachInfo(context, ProviderInfo().apply { authority = "transfer.fixture" })
@@ -92,6 +93,22 @@ class TransferSafStorageTest {
         val resumed = SafTransferStorage(context).prepareOutgoing(uri, 0, prepared.offer.id)
         assertEquals(prepared.offer, resumed.offer)
         assertArrayEquals(bytes, resumed.stage.readBytes())
+    }
+
+    @Test fun completedOutgoingRetiresOnlyPrivateStageAndNeverRepreparesOriginal() {
+        val bytes = "completed outgoing".toByteArray()
+        val uri = provider.document("outgoing-completed", "sent.txt", bytes)
+        val prepared = storage.prepareOutgoing(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION, "9".repeat(32))
+        assertTrue(prepared.stage.isFile)
+        storage.retireCompletedOutgoing(prepared) { true }
+        assertFalse(prepared.stage.exists())
+        assertArrayEquals(bytes, provider.file(uri).readBytes())
+        storage.retireCompletedOutgoing(prepared) { true }
+        assertThrows(IllegalStateException::class.java) {
+            SafTransferStorage(context).prepareOutgoing(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION, prepared.offer.id)
+        }
+        assertFalse(prepared.stage.exists())
+        assertArrayEquals(bytes, provider.file(uri).readBytes())
     }
 
     @Test fun resumeDiscardsOnlyUncheckpointedSuffixAndRejectsAlteredPrefix() {
@@ -231,7 +248,7 @@ class TransferSafStorageTest {
         }
         val journal = File(directory, "journal.json")
         val originalJournal = journal.readBytes()
-        val originalStage = privateStage(binding).readBytes()
+        assertFalse(privateStage(binding).exists())
         val writes = provider.writes
         provider.file(destination).writeText("User changed the document after receipt")
         provider.beforeReadOpen = { error("Historical receipt lookup must not open the document") }
@@ -239,11 +256,121 @@ class TransferSafStorageTest {
         assertEquals(SavedDocument(destination.toString(), "receipt.txt"), storage.committedReceipt(binding))
         assertEquals(writes, provider.writes)
         assertArrayEquals(originalJournal, journal.readBytes())
-        assertArrayEquals(originalStage, privateStage(binding).readBytes())
+        assertFalse(privateStage(binding).exists())
+        SafTransferStorage(context).receive(binding).use {
+            assertTrue(it.committed)
+            assertEquals(bytes.size.toLong(), it.nextOffset)
+            assertEquals(SavedDocument(destination.toString(), "receipt.txt"), it.finish())
+        }
+        assertFalse(privateStage(binding).exists())
         assertEquals("User changed the document after receipt", provider.file(destination).readText())
         val other = binding.copy(peerDevice = "d".repeat(64))
         assertFalse(storage.hasCommittedReceipt(other))
         assertFalse(privateStage(other).parentFile!!.exists())
+    }
+
+    @Test fun savedButUnsyncedSafDestinationRetainsPrivateCopy() {
+        val bytes = "readback is not a durability proof".toByteArray()
+        val b = binding(bytes)
+        val destination = provider.document("unsynced", "received.txt", ByteArray(0))
+        val unsupported = SafTransferStorage(context) {
+            throw ErrnoException("fsync", OsConstants.EINVAL)
+        }
+        unsupported.receive(b).use {
+            it.chooseNewDestination(destination, flags)
+            it.append(0, bytes)
+            assertEquals(destination.toString(), it.finish().uri)
+            assertTrue(it.committed)
+        }
+        assertArrayEquals(bytes, provider.file(destination).readBytes())
+        assertArrayEquals(bytes, privateStage(b).readBytes())
+        assertTrue(unsupported.hasCommittedReceipt(b))
+        // Existing duplicates are only retired by an explicit exact-owner
+        // maintenance action. Changed destination or owner retains the bytes.
+        provider.file(destination).writeText("user changed destination")
+        SafTransferStorage(context).receive(b).use {
+            assertFalse(it.retireHistoricalSavedDuplicate { false })
+            assertFalse(it.retireHistoricalSavedDuplicate { true })
+        }
+        assertArrayEquals(bytes, privateStage(b).readBytes())
+        provider.file(destination).writeBytes(bytes)
+        // Retirement during the final durability barrier must not delete
+        // the still-owned exact stage despite an otherwise valid destination.
+        var ownerCurrent = true
+        val retiring = SafTransferStorage(context) { fd ->
+            android.system.Os.fsync(fd)
+            ownerCurrent = false
+        }
+        retiring.receive(b).use {
+            assertFalse(it.retireHistoricalSavedDuplicate { ownerCurrent })
+        }
+        assertArrayEquals(bytes, privateStage(b).readBytes())
+        SafTransferStorage(context).receive(b).use {
+            assertTrue(it.retireHistoricalSavedDuplicate { true })
+        }
+        assertFalse(privateStage(b).exists())
+        assertArrayEquals(bytes, provider.file(destination).readBytes())
+    }
+
+    @Test fun remappedProviderInodeDuringRetirementFsyncRetainsOriginalStage() {
+        val bytes = "same bytes but replaced provider inode".toByteArray()
+        val b = binding(bytes)
+        val destination = provider.document("remap-during-sync", "received.txt", ByteArray(0))
+        var syncs = 0
+        val original = provider.file(destination)
+        val old = File(original.parentFile, "previous-inode")
+        val remapping = SafTransferStorage(context) { fd ->
+            android.system.Os.fsync(fd)
+            if (++syncs == 2) {
+                assertTrue(original.renameTo(old))
+                original.writeBytes(bytes)
+            }
+        }
+        remapping.receive(b).use {
+            it.chooseNewDestination(destination, flags); it.append(0, bytes)
+            assertEquals(destination.toString(), it.finish().uri)
+            assertTrue(it.committed)
+        }
+        assertTrue(syncs >= 2)
+        assertArrayEquals(bytes, original.readBytes())
+        assertArrayEquals(bytes, old.readBytes())
+        assertArrayEquals(bytes, privateStage(b).readBytes())
+    }
+
+    @Test
+    @Config(sdk = [28], shadows = [DirectoryChannelShadowLinux::class, DirectoryChannelShadowBlockGuardOs::class])
+    fun legacyPublishedPathReplacedWithSymlinkRetainsStage() {
+        val bytes = "legacy exact bytes".toByteArray()
+        val b = ownBinding(bytes)
+        val unsupported = SafTransferStorage(context) {
+            throw ErrnoException("fsync", OsConstants.EINVAL)
+        }
+        val saved = unsupported.receive(b).use { stage ->
+            stage.prepareAutomatic(autoOwner(), "legacy", localDevice) { false }
+            stage.append(0, bytes)
+            stage.finish()
+        }
+        val target = File(checkNotNull(Uri.parse(saved.uri).path))
+        val original = File(checkNotNull(target.parentFile), "original-retained")
+        assertTrue(target.renameTo(original))
+        java.nio.file.Files.createSymbolicLink(target.toPath(), original.toPath())
+        SafTransferStorage(context).receive(b).use {
+            assertFalse(it.retireHistoricalSavedDuplicate { true })
+        }
+        assertArrayEquals(bytes, privateStage(b).readBytes())
+        assertArrayEquals(bytes, original.readBytes())
+        assertTrue(java.nio.file.Files.isSymbolicLink(target.toPath()))
+    }
+
+    @Test fun completedOutgoingChangedPrivateStageIsRetained() {
+        val bytes = "outgoing".toByteArray()
+        val uri = provider.document("modified-outgoing-private", "sent.txt", bytes)
+        val prepared = storage.prepareOutgoing(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION, "8".repeat(32))
+        val changed = "modified".toByteArray()
+        prepared.stage.writeBytes(changed)
+        storage.retireCompletedOutgoing(prepared) { true }
+        assertArrayEquals(changed, prepared.stage.readBytes())
+        assertArrayEquals(bytes, provider.file(uri).readBytes())
     }
 
     @Test fun nonemptyDestinationIsNeverOpenedForWriteOrChanged() {

@@ -236,6 +236,7 @@ internal class FileTransferRuntime private constructor(context: Context) {
     fun retrySessionClose(owner: TransferOwner, id: String) = action(owner) { it.retrySessionClose(id) }
     fun reconcile(owner: TransferOwner, id: String) = action(owner) { it.reconcile(id) }
     fun recoverOriginal(expected: TransferRecovery) = action(expected.owner) { it.recoverOriginal(expected) }
+    fun reclaimSavedDuplicates(owner: TransferOwner) = action(owner) { it.reclaimSavedDuplicates(owner) }
 
     // Explicit Send/retry and authenticated automatic receives request the dataSync foreground type.
     fun send(owner: TransferOwner, uri: Uri, flags: Int, recipient: TransferRecipient) =

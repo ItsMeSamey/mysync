@@ -38,6 +38,9 @@ internal class MainRootDashboard(
     private val application = activity.application as CenteralApplication
     private val transferRuntime = FileTransferRuntime.get(activity)
     private var recovery: TransferRecovery? = null
+    private var reclaimBusy = false
+    private var reclaimResult: String? = null
+    private var lastReclaimOwner: TransferOwner? = null
     private var recoveryBusy = false
     private var recoveryChecked = false
     private val binding = BuiltInTunnelBinding(identity.publicId, generation)
@@ -104,6 +107,11 @@ internal class MainRootDashboard(
                 // A queued observer publication never authorizes a stale operation.
                 val next = currentRecovery()
                 if (next != recovery) { recovery = next; recoveryChecked = false; recoveryBusy = false; invalidate() }
+                val reclaimOwner = currentReclaimOwner()
+                if (lastReclaimOwner != reclaimOwner) {
+                    lastReclaimOwner = reclaimOwner
+                    if (tab == MobileTab.Account) invalidate()
+                }
             }
         }
         chrome.feedback.addView(feedbackRow, LinearLayout.LayoutParams(-1, -2))
@@ -169,7 +177,10 @@ internal class MainRootDashboard(
                     !busy, sensitive::openExport, !busy,
                     { available() && transfers.submit(AccountOperation.Logout) { parseIdentity(RustBridge.nativeLogout()) } },
                     { value -> if (current()) activity.getSystemService(ClipboardManager::class.java)
-                        .setPrimaryClip(ClipData.newPlainText("MySync", value)) })
+                        .setPrimaryClip(ClipData.newPlainText("MySync", value)) },
+                    canReclaim = !reclaimBusy && currentReclaimOwner() != null,
+                    reclaimResult = reclaimResult,
+                    onReclaim = ::reclaimTransferCopies)
             }
         }
     }
@@ -189,6 +200,37 @@ internal class MainRootDashboard(
         if (chrome.page.getChildAt(0) === next) return
         chrome.page.removeAllViews()
         if (next != null) chrome.page.addView(next, FrameLayout.LayoutParams(-1, -1))
+    }
+
+    private fun currentReclaimOwner(): TransferOwner? {
+        if (!resumed || !available()) return null
+        val runtime = transferRuntime.snapshot()
+        if (runtime.attaching || runtime.retiring) return null
+        val transfer = runtime.transfer ?: return null
+        val owner = transfer.owner ?: return null
+        return owner.takeIf { transfer.canStartTransfer && !transfer.retiring &&
+            owner.accountId == identity.publicId && owner.accountGeneration == generation }
+    }
+
+    private fun reclaimTransferCopies() {
+        if (reclaimBusy || tab != MobileTab.Account) return
+        val owner = currentReclaimOwner() ?: return
+        reclaimBusy = true
+        reclaimResult = "Checking verified copies…"
+        invalidate()
+        transferRuntime.reclaimSavedDuplicates(owner).whenComplete { result, failure ->
+            activity.runOnUiThread {
+                if (!closed && current()) {
+                    reclaimBusy = false
+                    val stillOwner = transferRuntime.snapshot().transfer?.owner == owner
+                    reclaimResult = if (failure != null || !stillOwner || result == null)
+                        "Transfer copies were not fully checked"
+                    else "${android.text.format.Formatter.formatFileSize(activity, result.retiredBytes)} reclaimed; ${result.retained} retained" +
+                        if (result.uncertain == 0) "" else "; ${result.uncertain} unconfirmed"
+                    invalidate()
+                }
+            }
+        }
     }
 
     private fun currentRecovery(): TransferRecovery? =

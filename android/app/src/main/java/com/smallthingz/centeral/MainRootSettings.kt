@@ -57,6 +57,8 @@ internal class MainRootSettings(
     private val palette = ui.observePalette { bindTheme() }
     private val export = ui.button("Export recovery key", false, CenteralButtonTier.OUTLINED) {}
     private val logoutButton = ui.button("Log out", false, CenteralButtonTier.OUTLINED) {}
+    private val reclaim = ui.button("Reclaim transfer copies", false, CenteralButtonTier.OUTLINED) {}
+    private val reclaimStatus = ui.text("", tone = CenteralTextTone.MUTED).apply { visibility = View.GONE }
 
     val view: View = ui.column(
         heading("Account ID"),
@@ -67,7 +69,7 @@ internal class MainRootSettings(
             setPaddingRelative(inset, inset, inset, inset)
         }),
         heading("Appearance"), themeSelector.view,
-        export, logoutButton, gapDp = NativeScreenSpacing.SECTION_VERTICAL_DP,
+        reclaim, reclaimStatus, export, logoutButton, gapDp = NativeScreenSpacing.SECTION_VERTICAL_DP,
     )
 
     private val restoreLogout = Runnable { showLogoutIfNeeded() }
@@ -96,6 +98,9 @@ internal class MainRootSettings(
         canLogout: Boolean,
         onLogout: () -> Boolean,
         onCopy: (String) -> Unit,
+        canReclaim: Boolean = false,
+        reclaimResult: String? = null,
+        onReclaim: () -> Unit = {},
     ) {
         if (closed) return
         if (savedAccountId != null && savedAccountId != identity.publicId) logoutWanted = false
@@ -114,6 +119,9 @@ internal class MainRootSettings(
             ThemeMode.Dark -> NativeThemeMode.DARK
         }
         bindTheme()
+        ui.bindButton(reclaim, "Reclaim transfer copies", canReclaim) { if (canReclaim) onReclaim() }
+        reclaimStatus.visibility = if (reclaimResult == null) View.GONE else View.VISIBLE
+        reclaimStatus.setText(reclaimResult.orEmpty())
         ui.bindButton(export, "Export recovery key", canExport) { if (canExport) onExport() }
         ui.bindButton(logoutButton, "Log out", canLogout) {
             if (logoutAllowed) {

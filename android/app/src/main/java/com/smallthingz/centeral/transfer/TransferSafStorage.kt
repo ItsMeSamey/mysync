@@ -64,6 +64,8 @@ internal data class PreparedOutgoing(val offer: TransferOffer, val stage: File)
 internal data class SavedDocument(val uri: String, val displayName: String)
 internal data class AutomaticReceiveAttempt(val session: String, val provider: String, val generation: Long)
 internal data class AutomaticRecoveryResult(val saved: Int, val retained: Int)
+internal data class SavedStageReclaimResult(val verifiedCopiesRetired: Int, val retiredBytes: Long,
+    val retained: Int, val uncertain: Int)
 internal class PendingDocumentCommitException(val documentUri: String, cause: Throwable? = null) :
     IOException("The document save is not confirmed. It will only be checked, never automatically written again.", cause)
 
@@ -143,6 +145,31 @@ internal class SafTransferStorage(context: Context,
         }
     }
 
+    // Sole caller is the serial transfer actor after exact authenticated
+    // Complete, persisted completed selection and original operation settlement.
+    // Original selected document is never opened or deleted here.
+    fun retireCompletedOutgoing(prepared: PreparedOutgoing, stillCurrent: () -> Boolean) {
+        val offer = prepared.offer
+        val directory = File(root, "out-${offer.id}")
+        val stage = File(directory, "stage.bin")
+        try {
+            check(stillCurrent() && prepared.stage == stage && Files.isDirectory(directory.toPath(), LinkOption.NOFOLLOW_LINKS))
+            PrivateLock(directory).use {
+                val saved = readJournal(File(directory, "journal.json"))
+                check(saved.transferString("state") in setOf("prepared", "completed") &&
+                    TransferOffer.fromJson(saved.getJSONObject("offer")) == offer)
+                if (saved.transferString("state") != "completed")
+                    writeJournal(directory, saved.put("state", "completed"))
+                if (Files.exists(stage.toPath(), LinkOption.NOFOLLOW_LINKS)) {
+                    if (retireExactPrivateStage(stage, offer, { !stillCurrent() }) { stillCurrent() })
+                        syncPrivateDirectory(directory)
+                }
+            }
+        } catch (_: Exception) {
+            android.util.Log.w("MySyncTransfer", "Completed outgoing stage cleanup deferred")
+        }
+    }
+
     fun receive(binding: TransferBinding): ReceiveStage = ReceiveStage(binding)
 
     /**
@@ -187,6 +214,50 @@ internal class SafTransferStorage(context: Context,
             }
         }
         return AutomaticRecoveryResult(savedCount, retainedCount)
+    }
+
+    /**
+     * Explicit owner-authorized local maintenance, never periodic/startup
+     * polling. Unknown/malformed/pending/different account data is retained.
+     * The result contains aggregate technical counts, never URI/path/name.
+     */
+    fun reclaimSavedDuplicates(owner: TransferOwner, appId: String,
+        stillCurrent: () -> Boolean): SavedStageReclaimResult {
+        var retired = 0
+        var bytes = 0L
+        var retained = 0
+        var uncertain = 0
+        Files.newDirectoryStream(root.toPath(), "in-*").use { directories ->
+            for (entry in directories) {
+                if (!stillCurrent()) break
+                if (!entry.fileName.toString().matches(Regex("in-[0-9a-f]{64}")) ||
+                    !Files.isDirectory(entry, LinkOption.NOFOLLOW_LINKS)) continue
+                val privateStage = entry.resolve("stage.bin")
+                if (!Files.exists(privateStage, LinkOption.NOFOLLOW_LINKS)) continue
+                try {
+                    val saved = readJournal(entry.resolve("journal.json").toFile())
+                    val identity = saved.getJSONObject("binding")
+                    if (identity.transferString("local_account") != owner.accountId ||
+                        identity.transferString("app_id") != appId) continue
+                    if (saved.transferString("state") != "saved") { retained++; continue }
+                    check(Files.isRegularFile(privateStage, LinkOption.NOFOLLOW_LINKS))
+                    val binding = TransferBinding.fromJson(identity)
+                    check(entry.fileName.toString() == "in-${binding.storageKey()}")
+                    ReceiveStage(binding, recoveryOnly = true).use { stage ->
+                        val size = Files.size(privateStage)
+                        if (stillCurrent() && stage.retireHistoricalSavedDuplicate(stillCurrent)) {
+                            retired++
+                            bytes = Math.addExact(bytes, size)
+                        } else if (Files.exists(privateStage, LinkOption.NOFOLLOW_LINKS)) retained++
+                        else uncertain++
+                    }
+                } catch (_: Exception) {
+                    if (Files.exists(privateStage, LinkOption.NOFOLLOW_LINKS)) retained++
+                    else uncertain++
+                }
+            }
+        }
+        return SavedStageReclaimResult(retired, bytes, retained, uncertain)
     }
 
     /** Historical receipt only: never creates a stage or rereads the user's document. */
@@ -257,18 +328,26 @@ internal class SafTransferStorage(context: Context,
                 check(state in setOf("receiving", "destination_selected", "commit_pending", "saved"))
                 check((state == "receiving") == (destinationUri == null))
                 if (destinationUri != null) requireReceiveDestination(Uri.parse(destinationUri), automatic, journal.optionalString("destination_name"))
-                requirePrivateFile(stage)
-                check(stage.length() >= nextOffset) { "Checkpoint exceeds retained private bytes" }
-                if (recoveryOnly) check(stage.length() == nextOffset) { "Original recovery stage length differs" }
-                prefix = hashPrefix(stage, nextOffset, { false })
-                check(snapshotHash(prefix) == journal.getString("prefix_sha256")) { "Checkpoint prefix changed" }
-                if (state == "commit_pending" || state == "saved") {
-                    check(nextOffset == binding.offer.size && snapshotHash(prefix) == binding.offer.sha256)
-                }
-                // Only our uncheckpointed private suffix is discarded, never a SAF document.
-                if (stage.length() != nextOffset) RandomAccessFile(stage, "rw").use {
-                    it.setLength(nextOffset)
-                    it.fd.sync()
+                if (state == "saved" && !Files.exists(stage.toPath(), LinkOption.NOFOLLOW_LINKS)) {
+                    // A saved receipt is the terminal authority. Resume/duplicate
+                    // acknowledgment needs no private payload, and never recreates it.
+                    check(nextOffset == binding.offer.size &&
+                        journal.transferString("prefix_sha256") == binding.offer.sha256)
+                    prefix = MessageDigest.getInstance("SHA-256")
+                } else {
+                    requirePrivateFile(stage)
+                    check(stage.length() >= nextOffset) { "Checkpoint exceeds retained private bytes" }
+                    if (recoveryOnly) check(stage.length() == nextOffset) { "Original recovery stage length differs" }
+                    prefix = hashPrefix(stage, nextOffset, { false })
+                    check(snapshotHash(prefix) == journal.getString("prefix_sha256")) { "Checkpoint prefix changed" }
+                    if (state == "commit_pending" || state == "saved") {
+                        check(nextOffset == binding.offer.size && snapshotHash(prefix) == binding.offer.sha256)
+                    }
+                    // Only our uncheckpointed private suffix is discarded, never a SAF document.
+                    if (stage.length() != nextOffset) RandomAccessFile(stage, "rw").use {
+                        it.setLength(nextOffset)
+                        it.fd.sync()
+                    }
                 }
             } catch (failure: Throwable) {
                 lock.close()
@@ -409,6 +488,7 @@ internal class SafTransferStorage(context: Context,
             if (committed) return@ioOperation SavedDocument(uri.toString(), journal.getString("destination_name"))
             check(nextOffset == binding.offer.size) { "Transfer is incomplete" }
             check(hashFile(stage, binding.offer.size, stop).second == binding.offer.sha256) { "Received file checksum differs" }
+            var destinationSynced = false
             if (!pendingCommit) {
                 requireEmptyDocument(uri, io)
                 checkCancellation(stop)
@@ -434,7 +514,10 @@ internal class SafTransferStorage(context: Context,
                         }
                         output.flush()
                         if (regular) {
-                            try { syncProviderDescriptor(descriptor.fileDescriptor) }
+                            try {
+                                syncProviderDescriptor(descriptor.fileDescriptor)
+                                destinationSynced = true
+                            }
                             catch (error: ErrnoException) {
                                 if (error.errno !in setOf(OsConstants.EINVAL, OsConstants.ENOSYS, OsConstants.EOPNOTSUPP)) throw error
                             }
@@ -454,6 +537,9 @@ internal class SafTransferStorage(context: Context,
                 }
                 val name = documentName(uri, io).ifBlank { journal.getString("destination_name") }
                 checkpoint(copyJournal().put("state", "saved").put("destination_name", name))
+                // Generic SAF may be a pipe or decline fsync. Readback alone
+                // does not prove durable storage; retain the private copy.
+                if (destinationSynced) retireSavedStage(uri, io, stop)
                 return@ioOperation SavedDocument(uri.toString(), name)
             } catch (failure: Throwable) {
                 throw PendingDocumentCommitException(uri.toString(), failure)
@@ -555,6 +641,10 @@ internal class SafTransferStorage(context: Context,
             check(!row.pending && row.name != pendingName && validTransferFileName(row.name)) { "Downloads publication is unconfirmed" }
             checkReadback(openInput(uri, io), stop)
             autoCheckpoint("published", destination = uri, saved = true, name = row.name)
+            // A recovered "writing" checkpoint may predate the original
+            // fsync. Demand a real final regular descriptor durability
+            // barrier even on a recovered publication before retiring.
+            retireSavedStage(uri, io, stop)
             return SavedDocument(uri.toString(), row.name)
         }
 
@@ -624,7 +714,86 @@ internal class SafTransferStorage(context: Context,
             autoCheckpoint("published", destination = uri, saved = true, name = name)
             // After durable publication retire only our exact temp hardlink; no user file is removed.
             if (same(temp)) { Os.remove(temp.path); syncPrivateDirectory(root) }
+            retireSavedStage(uri, io, stop)
             return SavedDocument(uri.toString(), name)
+        }
+
+        // Called with the original private transfer owner lock, only after
+        // a durable exact saved receipt and verified durable destination.
+        // Cleanup failure never converts a successful save back into a write.
+        // The extra retirement proof is separate from the established save
+        // readback. A failure here retains the stage, not a failed/replayed save.
+        // Hash, actual fsync, and pre/post identity MUST name one regular FD.
+        private fun verifyAndSyncSavedDestination(uri: Uri, io: OwnedIo, stop: () -> Boolean): Boolean = try {
+            fun verify(fd: FileDescriptor, input: java.io.InputStream): android.system.StructStat {
+                val before = Os.fstat(fd)
+                check(OsConstants.S_ISREG(before.st_mode) && before.st_size == binding.offer.size)
+                check(hashStream(input, binding.offer.size, stop).second == binding.offer.sha256)
+                check(sameSavedIdentity(before, Os.fstat(fd)))
+                syncProviderDescriptor(fd)
+                val after = Os.fstat(fd)
+                check(sameSavedIdentity(before, after))
+                checkCancellation(stop)
+                return after
+            }
+            if (uri.scheme == "file") {
+                val file = File(checkNotNull(uri.path))
+                val original = legacyStat(file)
+                val auto = automaticRecord()
+                check(original.st_dev == auto.transferLong("temp_dev") &&
+                    original.st_ino == auto.transferLong("temp_ino"))
+                val fd = Os.open(file.path, OsConstants.O_RDONLY or OsConstants.O_NOFOLLOW or PRIVATE_OPEN_CLOEXEC, 0)
+                io.track(FileInputStream(fd)).use { input ->
+                    check(sameSavedIdentity(original, Os.fstat(input.fd)))
+                    val exact = verify(input.fd, input)
+                    syncPrivateDirectory(checkNotNull(file.parentFile))
+                    check(sameSavedIdentity(exact, legacyStat(file)))
+                }
+            } else {
+                val descriptor = io.track(resolver.openFileDescriptor(uri, "r", io.signal)
+                    ?: throw IOException("Saved document unavailable"))
+                io.track(ParcelFileDescriptor.AutoCloseInputStream(descriptor)).use { input ->
+                    val exact = verify(descriptor.fileDescriptor, input)
+                    // Provider URI may have been remapped during fsync. A fresh
+                    // read-only descriptor must still identify that same inode.
+                    // No external provider compare-and-unlink is atomic; never
+                    // claim a guarantee against later independent user edits.
+                    io.track(resolver.openFileDescriptor(uri, "r", io.signal)
+                        ?: throw IOException("Saved document unavailable")).use { current ->
+                        check(sameSavedIdentity(exact, Os.fstat(current.fileDescriptor)))
+                    }
+                }
+            }
+            true
+        } catch (_: Exception) { false }
+
+        private fun retireSavedStage(uri: Uri, io: OwnedIo, stop: () -> Boolean): Boolean {
+            check(committed && nextOffset == binding.offer.size &&
+                journal.transferString("prefix_sha256") == binding.offer.sha256)
+            try {
+                if (!Files.exists(stage.toPath(), LinkOption.NOFOLLOW_LINKS)) return true
+                if (!retireExactPrivateStage(stage, binding.offer, stop) {
+                    verifyAndSyncSavedDestination(uri, io, stop)
+                }) return false
+                syncPrivateDirectory(directory)
+                return true
+            } catch (_: Exception) {
+                android.util.Log.w("MySyncTransfer", "Verified transfer stage cleanup deferred")
+                return false
+            }
+        }
+
+        // Explicit maintenance only. Historical receipt checks remain pure
+        // metadata and never trigger a document re-open or a write. This
+        // reads only the exact original destination under ordinary app grants.
+        internal fun retireHistoricalSavedDuplicate(stillCurrent: () -> Boolean): Boolean = ioOperation { io ->
+            checkOpen()
+            if (!committed || !stillCurrent()) return@ioOperation false
+            if (!Files.exists(stage.toPath(), LinkOption.NOFOLLOW_LINKS)) return@ioOperation true
+            requirePrivateFile(stage)
+            val stop = { io.cancelled.get() || !stillCurrent() }
+            val uri = Uri.parse(checkNotNull(destinationUri))
+            retireSavedStage(uri, io, stop)
         }
 
         private fun checkReadback(input: java.io.InputStream, stop: () -> Boolean) {
@@ -806,6 +975,36 @@ private fun privateDirectory(directory: File) {
     syncPrivateDirectory(directory)
         directory.parentFile?.let { syncPrivateDirectory(it) }
 }
+private fun sameSavedIdentity(a: android.system.StructStat, b: android.system.StructStat): Boolean =
+    a.st_dev == b.st_dev && a.st_ino == b.st_ino && a.st_mode == b.st_mode &&
+        a.st_size == b.st_size && a.st_nlink > 0 && b.st_nlink > 0 &&
+        a.st_mtim == b.st_mtim && a.st_ctim == b.st_ctim
+
+// The owned transfer lock is held by the caller. The private stage
+// has no external writer; refuse any unexpected substitution anyway.
+private fun retireExactPrivateStage(file: File, offer: TransferOffer, stop: () -> Boolean,
+    authorize: () -> Boolean): Boolean {
+    requirePrivateFile(file)
+    val original = Os.lstat(file.path)
+    check(OsConstants.S_ISREG(original.st_mode) && original.st_size == offer.size)
+    val fd = Os.open(file.path, OsConstants.O_RDONLY or OsConstants.O_NOFOLLOW or
+        OsConstants.O_NONBLOCK or PRIVATE_OPEN_CLOEXEC, 0)
+    FileInputStream(fd).use { input ->
+        check(sameSavedIdentity(original, Os.fstat(input.fd)))
+        check(hashStream(input, offer.size, stop).second == offer.sha256)
+        check(sameSavedIdentity(original, Os.fstat(input.fd)))
+        checkCancellation(stop)
+        // Hold the actual verified private FD across the final destination
+        // proof/owner fence; no long stage hash occurs after that proof.
+        if (!authorize()) return false
+        check(sameSavedIdentity(original, Os.fstat(input.fd)))
+        check(sameSavedIdentity(original, Os.lstat(file.path)))
+        checkCancellation(stop)
+        Files.delete(file.toPath())
+        return true
+    }
+}
+
 private fun requirePrivateFile(file: File) {
     check(Files.isRegularFile(file.toPath(), LinkOption.NOFOLLOW_LINKS)) { "Private transfer file is unavailable" }
 }

@@ -113,6 +113,29 @@ class DirectoryChannelShadowLinuxTest {
         assertEquals(OsConstants.ENOENT, missing.errno)
         assertArrayEquals(byteArrayOf(7, 3, 9), committed.readBytes())
     }
+    @Test fun exactLegacyAppendAndNonReplacingHardlinkUseRealHostFiles() = withDirectory { root ->
+        val target = File(root, "legacy-stage").apply { writeBytes(byteArrayOf(1, 2, 3)) }
+        val append = OsConstants.O_WRONLY or OsConstants.O_APPEND or OsConstants.O_NOFOLLOW
+        FileOutputStream(Os.open(target.path, append, 0)).use {
+            it.write(byteArrayOf(4, 5)); it.fd.sync()
+        }
+        assertArrayEquals(byteArrayOf(1, 2, 3, 4, 5), target.readBytes())
+        val symlink = File(root, "legacy-symlink")
+        Files.createSymbolicLink(symlink.toPath(), target.toPath())
+        assertEquals(OsConstants.ELOOP, assertThrows(ErrnoException::class.java) {
+            Os.open(symlink.path, append, 0)
+        }.errno)
+        val published = File(root, "legacy-published")
+        Os.link(target.path, published.path)
+        assertEquals(Os.lstat(target.path).st_ino, Os.lstat(published.path).st_ino)
+        assertEquals(OsConstants.EEXIST, assertThrows(ErrnoException::class.java) {
+            Os.link(target.path, published.path)
+        }.errno)
+        Os.remove(target.path)
+        assertFalse(target.exists())
+        assertArrayEquals(byteArrayOf(1, 2, 3, 4, 5), published.readBytes())
+    }
+
     @Test fun regularReadCreateAndIdentityUseOwnedHostDescriptors() = withDirectory { root ->
         val target = File(root, "private-record")
         val missing = assertThrows(ErrnoException::class.java) { Os.open(target.path, flags, 0) }

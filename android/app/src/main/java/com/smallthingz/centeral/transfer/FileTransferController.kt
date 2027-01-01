@@ -370,6 +370,15 @@ internal class FileTransferController(
         persistOutcome(row)
     }
 
+    /** Explicit maintenance on the original idle owner, no new transfer or polling. */
+    fun reclaimSavedDuplicates(expected: TransferOwner): CompletableFuture<SavedStageReclaimResult> = submit {
+        check(wire().owner == expected && current.owner == expected && current.canStartTransfer &&
+            !operationStorageBlocked && !cancelIo.get() && incomingCleanup.isEmpty())
+        storage.reclaimSavedDuplicates(expected, wire().appId) {
+            !retiring.get() && !cancelIo.get() && wire().owner == expected
+        }
+    }
+
     /** Status-only recovery: the displayed token cannot target a successor row. */
     fun recoverOriginal(expected: TransferRecovery): CompletableFuture<Boolean> = submit {
         check(automaticReceives && wire().owner == expected.owner)
@@ -810,12 +819,19 @@ internal class FileTransferController(
                 }
                 TransferFrame.Complete -> {
                     check(row.authenticated && row.finishSent && row.bytes == row.offer!!.size)
-                    row.timing?.complete(wire().owner, row.session, monotonicNanos)
+                    val completedOwner = wire().owner
+                    row.timing?.complete(completedOwner, row.session, monotonicNanos)
                     row.phase = TransferPhase.Completed
                     row.selection!!.put("state", "completed")
                     persistSelections()
                     wire().close(row.session!!); row.sessionClosed = true
                     settleOperation(row)
+                    row.prepared?.let { prepared ->
+                        storage.retireCompletedOutgoing(prepared) {
+                            !retiring.get() && !cancelIo.get() && wire().owner == completedOwner
+                        }
+                    }
+                    row.prepared = null
                 }
                 else -> error("Unexpected receiver frame")
             }

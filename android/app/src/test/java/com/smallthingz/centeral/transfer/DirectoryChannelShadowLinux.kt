@@ -7,6 +7,7 @@ import java.io.Closeable
 import java.io.RandomAccessFile
 import java.io.FileDescriptor
 import java.io.FileInputStream
+import java.io.FileOutputStream
 import java.io.IOException
 import java.nio.channels.ClosedChannelException
 import java.nio.channels.FileChannel
@@ -127,14 +128,37 @@ open class DirectoryChannelShadowLinux : ShadowLinux() {
     }
 
     @Implementation
+    protected fun link(oldPath: String, newPath: String) {
+        io("link") {
+            val original = Paths.get(oldPath)
+            if (!Files.isRegularFile(original, LinkOption.NOFOLLOW_LINKS))
+                throw ErrnoException("link", OsConstants.EINVAL)
+            Files.createLink(Paths.get(newPath), original)
+        }
+    }
+
+    @Implementation
+    protected fun remove(path: String) {
+        io("remove") {
+            val target = Paths.get(path)
+            if (!Files.isRegularFile(target, LinkOption.NOFOLLOW_LINKS))
+                throw ErrnoException("remove", OsConstants.EINVAL)
+            Files.delete(target)
+        }
+    }
+
+    @Implementation
     protected fun getuid(): Int = hostUid
 
     private fun openRegular(path: Path, flags: Int, mode: Int): FileDescriptor = io("open") {
         val access = flags and OsConstants.O_ACCMODE
         val supported = OsConstants.O_ACCMODE or OsConstants.O_CREAT or OsConstants.O_EXCL or
-            OsConstants.O_NOFOLLOW or OsConstants.O_NONBLOCK or PRIVATE_OPEN_CLOEXEC
+            OsConstants.O_NOFOLLOW or OsConstants.O_NONBLOCK or OsConstants.O_APPEND or PRIVATE_OPEN_CLOEXEC
+        val append = flags and OsConstants.O_APPEND != 0
         if (flags and supported.inv() != 0 || access !in listOf(OsConstants.O_RDONLY, OsConstants.O_WRONLY, OsConstants.O_RDWR) ||
-            flags and OsConstants.O_EXCL != 0 && flags and OsConstants.O_CREAT == 0) {
+            flags and OsConstants.O_EXCL != 0 && flags and OsConstants.O_CREAT == 0 ||
+            append && (access != OsConstants.O_WRONLY || flags and OsConstants.O_CREAT != 0 ||
+                flags and OsConstants.O_NOFOLLOW == 0)) {
             throw ErrnoException("open", OsConstants.EINVAL)
         }
         var before = try { unixStat(path) } catch (_: NoSuchFileException) { null }
@@ -154,6 +178,10 @@ open class DirectoryChannelShadowLinux : ShadowLinux() {
         val descriptor: FileDescriptor
         if (access == OsConstants.O_RDONLY) {
             val stream = FileInputStream(path.toFile()); owner = stream; descriptor = stream.fd
+        } else if (append) {
+            // Real host append descriptor, never seek/truncate the existing
+            // file. Android kernel append still separately qualified.
+            val stream = FileOutputStream(path.toFile(), true); owner = stream; descriptor = stream.fd
         } else {
             val file = RandomAccessFile(path.toFile(), "rw"); owner = file; descriptor = file.fd
         }

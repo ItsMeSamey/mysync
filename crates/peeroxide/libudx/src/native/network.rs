@@ -230,12 +230,51 @@ pub fn network_interfaces() -> Result<Vec<NetworkInterface>> {
             },
         })
         .collect::<Vec<_>>();
-    interfaces.sort_by(|left, right| {
-        (&left.name, left.family.as_u8(), left.address.to_string()).cmp(&(
-            &right.name,
-            right.family.as_u8(),
-            right.address.to_string(),
-        ))
-    });
+    interfaces.sort_by(network_interface_order);
     Ok(interfaces)
+}
+
+// Preserve the existing textual IP ordering exactly. Most comparisons resolve
+// on interface name or family, before either IP string needs to be allocated.
+fn network_interface_order(left: &NetworkInterface, right: &NetworkInterface) -> std::cmp::Ordering {
+    left.name.cmp(&right.name)
+        .then_with(|| left.family.as_u8().cmp(&right.family.as_u8()))
+        .then_with(|| left.address.to_string().cmp(&right.address.to_string()))
+}
+
+#[cfg(test)]
+mod interface_order_tests {
+    use super::*;
+
+    fn fixture(name: &str, address: &str, index: u32) -> NetworkInterface {
+        let address: IpAddr = address.parse().unwrap();
+        let family = if address.is_ipv4() { IpFamily::Ipv4 } else { IpFamily::Ipv6 };
+        let netmask = if address.is_ipv4() { "255.255.255.0" } else { "ffff:ffff:ffff:ffff::" };
+        NetworkInterface { name: name.into(), address, netmask: netmask.parse().unwrap(), family,
+            internal: address.is_loopback(), index: Some(index) }
+    }
+
+    #[test]
+    fn lazy_network_order_matches_original_textual_stable_sort() {
+        let rows = vec![fixture("wlan0", "2001:db8::2", 1), fixture("eth0", "10.0.0.2", 2),
+            fixture("eth0", "2001:db8::10", 3), fixture("eth0", "10.0.0.10", 4),
+            fixture("lo", "::1", 5), fixture("wlan0", "192.168.0.2", 6),
+            fixture("eth0", "2001:db8::2", 7), fixture("eth0", "10.0.0.2", 8),
+            fixture("eth1", "10.0.0.2", 9), fixture("wlan0", "::ffff:192.0.2.1", 10),
+            fixture("eth0", "0.0.0.0", 11), fixture("lo", "127.0.0.1", 12)];
+        let original = |left: &NetworkInterface, right: &NetworkInterface| {
+            (&left.name, left.family.as_u8(), left.address.to_string()).cmp(&(
+                &right.name, right.family.as_u8(), right.address.to_string()))
+        };
+        for left in &rows { for right in &rows {
+            assert_eq!(network_interface_order(left, right), original(left, right));
+        }}
+        for rotate in 0..rows.len() { for reverse in [false, true] {
+            let mut actual = rows.clone(); actual.rotate_left(rotate);
+            if reverse { actual.reverse(); }
+            let mut expected = actual.clone(); expected.sort_by(original);
+            actual.sort_by(network_interface_order);
+            assert_eq!(actual, expected); // includes original stable order of equal sort keys
+        }}
+    }
 }

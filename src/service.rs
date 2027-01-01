@@ -1,5 +1,7 @@
 //! Authenticated local provider used by applications through `centeral-sdk`.
 mod conditional_kv;
+#[cfg(feature = "gallery-owner-review")]
+mod gallery_owner;
 #[cfg(all(target_os="linux",feature="desktop-owned-data"))]
 mod desktop_own_data_identity;
 #[cfg(any(all(target_os="linux",feature="desktop-owned-data"),all(any(target_os="linux",target_os="android"),feature="android-owned-data")))]

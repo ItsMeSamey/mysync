@@ -28,6 +28,8 @@ struct FileStamp {
     dev: u64,
     inode: u64,
     uid: u32,
+    #[cfg(feature = "gallery-owner-review")]
+    gid: u32,
     mode: u32,
     len: u64,
     mtime: i64,
@@ -41,6 +43,8 @@ impl From<&Metadata> for FileStamp {
             dev: m.dev(),
             inode: m.ino(),
             uid: m.uid(),
+            #[cfg(feature = "gallery-owner-review")]
+            gid: m.gid(),
             mode: m.mode(),
             len: m.len(),
             mtime: m.mtime(),
@@ -64,6 +68,8 @@ pub(super) struct DesktopOwnIdentity {
     pub(super) label: String,
     pub(super) known_wikidict: bool,
     pub(super) known_mycal: bool,
+    #[cfg(feature = "gallery-owner-review")]
+    pub(super) gallery: Option<super::gallery_owner::Candidate>,
     known_mykb: bool,
     known_myfm: bool,
     pub(super) known_control:bool,
@@ -246,7 +252,19 @@ fn identity(path: &Path, file: &File, stamp: FileStamp) -> io::Result<DesktopOwn
             return Err(unavailable());
         }
     }
+    #[cfg(feature = "gallery-owner-review")]
+    let gallery = if path.as_os_str() == super::gallery_owner::EXECUTABLE {
+        use std::os::unix::fs::FileExt;
+        let mut magic = [0; 4];
+        file.read_exact_at(&mut magic, 0).map_err(|_| unavailable())?;
+        Some(super::gallery_owner::linux(path, stamp.uid, stamp.gid, stamp.mode, magic)
+            .ok_or_else(unavailable)?)
+    } else {
+        None
+    };
     Ok(DesktopOwnIdentity {
+        #[cfg(feature = "gallery-owner-review")]
+        gallery,
         namespace: format!("owned-app-v1:{namespace}"),
         binding: hex::encode(binding.finalize()),
         label: label.to_owned(),
@@ -565,12 +583,14 @@ pub(super) fn serve_connection(
 }
 
 #[cfg(test)]
-pub(super) fn mycal_identity_fixture(path: &str, uid: u32) -> DesktopOwnIdentity {
+pub(super) fn desktop_identity_fixture(path: &str, uid: u32) -> DesktopOwnIdentity {
     DesktopOwnIdentity {
         namespace: "owned-app-v1:test-linux".into(),
         binding: "f".repeat(64),
         label: "MyCal".into(),
         known_mycal: mycal_path(Path::new(path), uid),
+        #[cfg(feature = "gallery-owner-review")]
+        gallery: super::gallery_owner::linux(Path::new(path), uid, 0, 0o100755, *b"\x7fELF"),
         known_wikidict: false,
         known_mykb: false,
         known_myfm: false,

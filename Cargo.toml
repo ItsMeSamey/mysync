@@ -10,6 +10,8 @@ autobins = false
 autoexamples = false
 
 [features]
+# Candidate identity and active roster only. Never grants Gallery storage access.
+gallery-owner-review = []
 # Staged account-owned LAN discovery codec/daemon; no product activation yet.
 lan-discovery = ["dep:mdns-sd", "dep:if-addrs"]
 android-exit-host = ["mesh-core", "dep:centeral-vpn", "dep:getrandom"]

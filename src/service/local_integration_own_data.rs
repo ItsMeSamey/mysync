@@ -3,6 +3,8 @@
 //! retain the actual Binder installation and Provider owner before invoking.
 use super::passwords_bridge::PasswordsTransport;
 use super::*;
+#[cfg(feature = "gallery-owner-review")]
+use crate::service::gallery_owner;
 use centeral_sdk::conditional_kv::{KvMutation, KvMutationOutcome, KvMutationTarget};
 use centeral_sdk::protocol::{
     ACCOUNT_ONLY_RESOURCE_ID_PREFIX, ACCOUNT_ONLY_RESOURCE_SCOPE_KEY,
@@ -42,7 +44,12 @@ fn mail_registration_current(service:&CenteralService,state:&ServiceState)->Resu
 }
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-enum HistoricalOwned{WikiDict,Control,Mail}
+enum HistoricalOwned {
+    WikiDict, Control, Mail,
+    // No label in the generic registration allowlist, including the proposed resource.
+    #[cfg(feature = "gallery-owner-review")]
+    Gallery(gallery_owner::Candidate),
+}
 impl HistoricalOwned{
     fn label(self,id:&str)->Option<&'static str>{
         match (self,id){
@@ -69,6 +76,10 @@ pub(super) struct OwnDataDescriptor {
 }
 
 pub(in crate::service) fn reserved_namespace(app: &str) -> bool {
+    #[cfg(feature = "gallery-owner-review")]
+    if app == gallery_owner::NAMESPACE {
+        return true;
+    }
     app.starts_with(NAMESPACE_PREFIX) || ((cfg!(all(target_os="linux", feature="desktop-owned-data")) || cfg!(all(target_os="android", feature="android-owned-data"))) && app == WIKIDICT_NAMESPACE)
         || (cfg!(any(all(target_os="linux",feature="desktop-native-control"),feature="android-native-specialized"))&&app==CONTROL_NAMESPACE)
         || (cfg!(any(all(target_os="linux",feature="desktop-native-mail"),feature="android-native-specialized"))&&app==MAIL_NAMESPACE)
@@ -114,6 +125,10 @@ impl OwnDataDescriptor {
             }
             return Ok(Self::wikidict());
         }
+        #[cfg(feature = "gallery-owner-review")]
+        if let Some(owner) = gallery_owner::android(&principal.package_name, &principal.signer_sha256)? {
+            return Ok(Self::gallery(owner));
+        }
         if principal.package_name == MYCAL_PACKAGE
             && principal.signer_sha256.as_slice() != [MYCAL_SIGNER]
         {
@@ -152,6 +167,10 @@ impl OwnDataDescriptor {
 
     #[cfg(all(target_os="linux",feature="desktop-owned-data"))]
     fn desktop(identity:&super::super::desktop_own_data_identity::DesktopOwnIdentity)->Self{
+        #[cfg(feature = "gallery-owner-review")]
+        if let Some(owner) = identity.gallery {
+            return Self::gallery(owner);
+        }
         if identity.known_mycal {
             return Self::package_descriptor(MYCAL_PACKAGE, &[MYCAL_SIGNER.to_owned()]);
         }
@@ -183,6 +202,23 @@ impl OwnDataDescriptor {
         Self{package:"BetterMail".into(),historical_package:false,namespace:MAIL_NAMESPACE.into(),binding:String::new(),historical:Some(HistoricalOwned::Mail)}
     }
     fn known_mail(&self)->bool{self.historical==Some(HistoricalOwned::Mail)}
+    #[cfg(feature = "gallery-owner-review")]
+    fn gallery(owner: gallery_owner::Candidate) -> Self {
+        Self {
+            package: owner.label.into(),
+            historical_package: false,
+            namespace: owner.namespace.into(),
+            binding: String::new(),
+            historical: Some(HistoricalOwned::Gallery(owner)),
+        }
+    }
+    fn roster_only(&self) -> bool {
+        #[cfg(feature = "gallery-owner-review")]
+        if let Some(HistoricalOwned::Gallery(_)) = self.historical {
+            return true;
+        }
+        false
+    }
     fn is_mycal(&self) -> bool {
         self.historical_package && self.package == MYCAL_PACKAGE
     }
@@ -231,6 +267,9 @@ impl OwnDataDescriptor {
         }
         let mut apps = state.apps.iter().filter(|app| app.id == self.namespace);
         let registered = apps.next();
+        if self.roster_only() && registered.is_some() {
+            return Err("Unverified Gallery namespace");
+        }
         if registered.is_some_and(|app| {
             if self.known_mail(){
                 app.display_name!="BetterMail"||!(app.protocols==["bettermail.auth.v1","bettermail.sync.v1"]
@@ -570,7 +609,7 @@ async fn open_descriptor(mut service:CenteralService,account:String,descriptor:O
         if current.next().is_some() || state.current_device_id != id || !hex(&id, 64) {
             return Err("Own-data local device unavailable".into());
         }
-        let roster=if descriptor.known_control()||descriptor.known_mail(){Some(active_roster(&state,&id)?.into_iter().map(str::to_owned).collect())}else{None};
+        let roster=if descriptor.known_control()||descriptor.known_mail()||descriptor.roster_only(){Some(active_roster(&state,&id)?.into_iter().map(str::to_owned).collect())}else{None};
         (id,roster)
     };
     let owner = Arc::new(OwnDataOwner {
@@ -741,6 +780,9 @@ impl OwnDataExchange {
         op: OwnDataOperation,
         io: &mut impl PasswordsTransport,
     ) -> Result<OwnDataReply, String> {
+        if self.owner.descriptor.roster_only() && !matches!(op, OwnDataOperation::Roster) {
+            return Err("Gallery requires an approved pair and verified original writer".into());
+        }
         let app = self.owner.descriptor.namespace();
         match op {
             OwnDataOperation::Describe { id } => {
@@ -918,6 +960,31 @@ mod tests {
         }
         out
     }
+    #[cfg(feature = "gallery-owner-review")]
+    #[test]
+    fn gallery_is_roster_only_even_for_exact_registration() {
+        let mut phone = principal("dev.aicore.gallery", b'a', 12345);
+        assert!(OwnDataDescriptor::from_principal(&phone).is_err());
+        phone.signer_sha256 = vec!["3866bc43d3dd58bc0cfa9c716a93aaa6f34abdfaa7315a3b924079397d1decfe".into()];
+        let descriptor = OwnDataDescriptor::from_principal(&phone).unwrap();
+        assert_eq!(descriptor.namespace(), "mygallery");
+        assert!(reserved_namespace(descriptor.namespace()));
+        assert!(descriptor.roster_only());
+        let id = "account-only-v1:mygallery-images-v1";
+        assert!(!descriptor.permits_resource(id));
+        assert!(!descriptor.registration_allowed(&descriptor.registration(id.into(), "MyGallery".into())));
+        #[cfg(all(target_os = "linux", feature = "desktop-owned-data"))]
+        {
+            use crate::service::desktop_own_data_identity::desktop_identity_fixture;
+            let identity = desktop_identity_fixture("/usr/bin/mygallery", 0);
+            let desktop = OwnDataDescriptor::desktop(&identity);
+            assert_eq!(desktop.namespace(), descriptor.namespace());
+            assert!(desktop.roster_only());
+            assert!(!desktop.permits_resource(id));
+            assert_ne!(desktop, descriptor);
+        }
+    }
+
     #[test]
     fn mycal_only_pinned_signer_and_exact_account_resource() {
         let mut phone = principal(MYCAL_PACKAGE, b'a', 12345);
@@ -941,16 +1008,16 @@ mod tests {
     #[cfg(all(target_os = "linux", feature = "desktop-owned-data"))]
     #[test]
     fn mycal_fresh_pair_and_reinstall_share_only_the_verified_identity() {
-        use crate::service::desktop_own_data_identity::mycal_identity_fixture;
+        use crate::service::desktop_own_data_identity::desktop_identity_fixture;
         let mut phone = principal(MYCAL_PACKAGE, b'a', 12345);
         phone.signer_sha256 = vec![MYCAL_SIGNER.into()];
         let android = OwnDataDescriptor::from_principal(&phone).unwrap();
         phone.uid = 23456;
         assert_eq!(OwnDataDescriptor::from_principal(&phone).unwrap(), android);
-        let desktop = OwnDataDescriptor::desktop(&mycal_identity_fixture("/usr/bin/MyCal", 0));
+        let desktop = OwnDataDescriptor::desktop(&desktop_identity_fixture("/usr/bin/MyCal", 0));
         assert_eq!(desktop, android);
         for (path, uid) in [("/usr/bin/MyCal", 1000), ("/opt/MyCal", 0), ("/usr/bin/mycal", 0)] {
-            let other = OwnDataDescriptor::desktop(&mycal_identity_fixture(path, uid));
+            let other = OwnDataDescriptor::desktop(&desktop_identity_fixture(path, uid));
             assert_ne!(other.namespace(), android.namespace());
         }
         let account = "c".repeat(64);

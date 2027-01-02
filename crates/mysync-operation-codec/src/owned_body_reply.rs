@@ -46,7 +46,7 @@ impl Reply{
             6=>Self::Demand(match read::<1>(input)?[0]{0=>None,kind@1..=3=>{let t=token(read(input)?)?;let s=match kind{1=>DemandSelector::Head(BodyHead::decode(&read::<144>(input)?)?),2=>DemandSelector::Child(BodyObjectRef::decode(&read::<216>(input)?)?),3=>DemandSelector::ChildByKey(ChildSelector::decode(&read::<176>(input)?)?),_=>unreachable!()};Some((t,s))},_=>return Err("owned body reply demand")}),
             7=>{let t=token(read(input)?)?;let offset=u64::from_be_bytes(read(input)?);let length=u32::from_be_bytes(read(input)?);if !chunk_valid(t,offset,length){return Err("owned body reply chunk");}Self::Chunk{token:t,offset,length}},
             8=>Self::RangeDone{token:token(read(input)?)?,next:u64::from_be_bytes(read(input)?)},
-            9=>{let t=token(read(input)?)?;let receipt=match read::<1>(input)?[0]{1=>TerminalReceipt::Head(BodyReceipt::decode(&read::<208>(input)?)?),2=>TerminalReceipt::Child(ChildReceipt::decode(&read::<280>(input)?)?),_=>return Err("owned terminal receipt kind")};Self::TerminalReceipt{token:t,receipt}},
+            9=>{let t=token(read(input)?)?;let receipt=match read::<1>(input)?[0]{1=>TerminalReceipt::Head(BodyReceipt::decode(&read::<208>(input)?)?),2=>TerminalReceipt::Child(ChildReceipt::decode(&read::<280>(input)?)?),3=>TerminalReceipt::CompleteFeed(BodyReceipt::decode(&read::<208>(input)?)?),_=>return Err("owned terminal receipt kind")};Self::TerminalReceipt{token:t,receipt}},
             _=>return Err("owned body reply tag")
         })
     }
@@ -80,7 +80,7 @@ impl Reply{
                 DemandSelector::ChildByKey(c)=>{if !c.valid(){return Err("owned body reply demand");}b[1]=3;b[18..194].copy_from_slice(&c.canonical());194}}},
             Self::Chunk{token:t,offset,length}=>{if !chunk_valid(*t,*offset,*length){return Err("owned body reply chunk");}b[0]=7;b[1..17].copy_from_slice(t);b[17..25].copy_from_slice(&offset.to_be_bytes());b[25..29].copy_from_slice(&length.to_be_bytes());29},
             Self::RangeDone{token:t,next}=>{token(*t)?;b[0]=8;b[1..17].copy_from_slice(t);b[17..25].copy_from_slice(&next.to_be_bytes());25},
-            Self::TerminalReceipt{token:t,receipt}=>{token(*t)?;if !receipt.valid(){return Err("owned terminal receipt")}let mut row=[0u8;298];row[0]=9;row[1..17].copy_from_slice(t);let n=match receipt{TerminalReceipt::Head(r)=>{row[17]=1;row[18..226].copy_from_slice(&r.canonical());226},TerminalReceipt::Child(r)=>{row[17]=2;row[18..298].copy_from_slice(&r.canonical());298}};return write(output,&row[..n]);},
+            Self::TerminalReceipt{token:t,receipt}=>{token(*t)?;if !receipt.valid(){return Err("owned terminal receipt")}let mut row=[0u8;298];row[0]=9;row[1..17].copy_from_slice(t);let n=match receipt{TerminalReceipt::Head(r)=>{row[17]=1;row[18..226].copy_from_slice(&r.canonical());226},TerminalReceipt::Child(r)=>{row[17]=2;row[18..298].copy_from_slice(&r.canonical());298},TerminalReceipt::CompleteFeed(r)=>{row[17]=3;row[18..226].copy_from_slice(&r.canonical());226}};return write(output,&row[..n]);},
         };
         write(output,&b[..len])
     }
@@ -187,7 +187,7 @@ pub fn read_range(input:&mut impl Read,expected_token:Token,offset:u64,length:u3
         let c=ChildReceipt{object:child,recipient:[7;32],durable_import:[8;32]};
         let t=[9;16];
         let mut digests=Vec::new();
-        for (receipt,kind,len) in [(TerminalReceipt::Head(h),1,226),(TerminalReceipt::Child(c),2,298)]{
+        for (receipt,kind,len) in [(TerminalReceipt::Head(h),1,226),(TerminalReceipt::Child(c),2,298),(TerminalReceipt::CompleteFeed(h),3,226)]{
             assert!(receipt.valid());assert_eq!(receipt.catalog(),head);assert_eq!(receipt.recipient(),[7;32]);
             let digest=receipt.confirmation_digest().unwrap();digests.push(digest);
             let notice=Reply::TerminalReceipt{token:t,receipt};let mut bytes=Vec::new();
@@ -207,6 +207,8 @@ pub fn read_range(input:&mut impl Read,expected_token:Token,offset:u64,length:u3
             assert_eq!(LocalCommand::read(&mut input),Ok(confirm));assert_eq!(LocalCommand::read(&mut input),Ok(LocalCommand::NextDemand));assert!(input.is_empty());
         }
         assert_ne!(digests[0],digests[1]);
+        assert_ne!(digests[0],digests[2]);assert_ne!(digests[1],digests[2]);
+        assert!(TerminalReceipt::CompleteFeed(BodyReceipt{durable_import:[0;32],..h}).confirmation_digest().is_err());
         assert_ne!(digests[0],TerminalReceipt::Head(BodyReceipt{recipient:[11;32],..h}).confirmation_digest().unwrap());
         assert_ne!(digests[0],TerminalReceipt::Head(BodyReceipt{durable_import:[12;32],..h}).confirmation_digest().unwrap());
         assert_ne!(digests[1],TerminalReceipt::Child(ChildReceipt{object:BodyObjectRef{child_key:[13;32],..child},..c}).confirmation_digest().unwrap());

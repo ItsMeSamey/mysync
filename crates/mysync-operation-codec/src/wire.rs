@@ -360,12 +360,15 @@ use super::*;
 /// Structural only; actual recipient/owner/generation and application
 /// persistence are separately verified by the original authenticated actor.
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-pub enum TerminalReceipt{Head(BodyReceipt),Child(ChildReceipt)}
+/// Head is durable catalog metadata only. CompleteFeed uses the same fixed
+/// opaque field with a distinct typed confirmation digest; only the
+/// original app can authenticate exact durable semantic prefix coverage.
+pub enum TerminalReceipt{Head(BodyReceipt),Child(ChildReceipt),CompleteFeed(BodyReceipt)}
 impl TerminalReceipt{
-    pub fn catalog(self)->BodyHead{match self{Self::Head(r)=>r.head,Self::Child(r)=>r.object.catalog}}
-    pub fn recipient(self)->Id{match self{Self::Head(r)=>r.recipient,Self::Child(r)=>r.recipient}}
+    pub fn catalog(self)->BodyHead{match self{Self::Head(r)|Self::CompleteFeed(r)=>r.head,Self::Child(r)=>r.object.catalog}}
+    pub fn recipient(self)->Id{match self{Self::Head(r)|Self::CompleteFeed(r)=>r.recipient,Self::Child(r)=>r.recipient}}
     pub fn valid(self)->bool{match self{
-        Self::Head(r)=>BodyReceipt::decode(&r.canonical())==Ok(r),
+        Self::Head(r)|Self::CompleteFeed(r)=>BodyReceipt::decode(&r.canonical())==Ok(r),
         Self::Child(r)=>ChildReceipt::decode(&r.canonical())==Ok(r),
     }}
     /// Exact original receipt binding for the local source confirmation.
@@ -375,7 +378,7 @@ impl TerminalReceipt{
         if !self.valid(){return Err("owned terminal receipt")}
         let mut h=Sha256::new();h.update(b"MySync app-owned terminal receipt relay v1\0");
         match self{Self::Head(r)=>{h.update([1]);h.update(r.canonical())},
-            Self::Child(r)=>{h.update([2]);h.update(r.canonical())}}
+            Self::Child(r)=>{h.update([2]);h.update(r.canonical())},Self::CompleteFeed(r)=>{h.update([3]);h.update(r.canonical())}}
         Ok(h.finalize().into())
     }
 }

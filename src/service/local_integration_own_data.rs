@@ -121,6 +121,50 @@ fn ordinary_package(package: &str) -> bool {
         )
         && !super::super::personal_apps::is_transport(package)
 }
+// Exact namespace derivation remains shared with the original platform
+// descriptor. Classification of an event is not authorization to read data.
+fn ordinary_package_namespace_digest(name: &str) -> [u8;32] {
+    let package = name.as_bytes();
+    let mut namespace_hash = Sha256::new();
+    namespace_hash.update(b"MySync account-owned application namespace v1\0");
+    namespace_hash.update((package.len() as u32).to_be_bytes());
+    namespace_hash.update(package);
+    namespace_hash.finalize().into()
+}
+
+/// Only a currently stored, exact ordinary hashed account-owned KV resource
+/// needs its own application's generic hint. Other apps cannot use the
+/// reserved namespace and reviewed local event access already excludes foreign
+/// resources. Native resource-wake capture/publish uses the separate current
+/// resource owner, not this durable generic queue. Historical, generic, shared,
+/// malformed or uncertain rows keep the existing event fanout.
+pub(in crate::service) fn ordinary_resource_event_owner_only(
+    state: &ServiceState, resource: &ResourceRecord,
+) -> bool {
+    if !resource.key.app_id.starts_with(NAMESPACE_PREFIX)
+        || resource.kind != ResourceKind::KeyValue
+        || !hex(&state.local_public_key,64) || !hex(&resource.public_key,64)
+        || !account_only_resource(resource) || !scoped_local_owner(state, resource)
+        || resource.metadata.len() != 2
+        || resource.metadata.get(ACCOUNT_ONLY_RESOURCE_SCOPE_KEY).map(String::as_str) != Some(ACCOUNT_ONLY_RESOURCE_SCOPE_V1)
+        || !resource.metadata.get(OWNER_MARKER).is_some_and(|binding| hex(binding,64))
+        || state.pending_resource_deletions.iter().any(|key| key == &resource.key)
+        || state.groups.iter().any(|group| group.resources.contains(&resource.key))
+    { return false; }
+    let mut apps = state.apps.iter().filter(|app| app.id == resource.key.app_id);
+    let Some(app) = apps.next() else { return false; };
+    if apps.next().is_some() || !app.protocols.is_empty() || !ordinary_package(&app.display_name)
+        || (app.display_name==MYDL_PACKAGE && (resource.key.resource_id!=MYDL_RESOURCE||resource.display_name!="MyDL"))
+        || (app.display_name==MYCAL_PACKAGE && (resource.key.resource_id!=MYCAL_RESOURCE||resource.display_name!=MYCAL_LABEL))
+    { return false; }
+    let mut namespace=[0;64];
+    if hex::encode_to_slice(ordinary_package_namespace_digest(&app.display_name),&mut namespace).is_err()
+        || app.id.strip_prefix(NAMESPACE_PREFIX).map(str::as_bytes)!=Some(namespace.as_slice())
+    { return false; }
+    let mut matching=state.resources.iter().filter(|current|current.key==resource.key);
+    matching.next()==Some(resource) && matching.next().is_none()
+}
+
 impl OwnDataDescriptor {
     /// Called only with the actual already verified local package principal.
     /// Stable across equal signing set on linked devices, never a string
@@ -152,11 +196,7 @@ impl OwnDataDescriptor {
     // reach this binding. Neither identity is supplied over the wire.
     fn package_descriptor(name: &str, signers: &[String]) -> Self {
         let package = name.as_bytes();
-        let mut namespace_hash = Sha256::new();
-        namespace_hash.update(b"MySync account-owned application namespace v1\0");
-        namespace_hash.update((package.len() as u32).to_be_bytes());
-        namespace_hash.update(package);
-        let namespace = hex::encode(namespace_hash.finalize());
+        let namespace = format!("{NAMESPACE_PREFIX}{}",hex::encode(ordinary_package_namespace_digest(name)));
         let mut hasher = Sha256::new();
         hasher.update(b"MySync verified application signing binding v1\0");
         hasher.update((package.len() as u32).to_be_bytes());
@@ -169,7 +209,7 @@ impl OwnDataDescriptor {
         Self {
             package: name.to_owned(),
             historical_package: true,
-            namespace: format!("{NAMESPACE_PREFIX}{namespace}"),
+            namespace,
             binding,
             historical: None,
         }
@@ -1828,5 +1868,65 @@ pub(in crate::service) async fn gallery_fixture(
         OwnDataReply::Absent => Ok(None),
         OwnDataReply::Value(value) => Ok(Some(value)),
         OwnDataReply::Unknown => Err("Gallery settlement unknown".into()),
+    }
+}
+
+#[cfg(test)]
+mod ordinary_resource_event_fanout_tests {
+    use super::*;
+    #[test]
+    fn exact_ordinary_resource_only_owner_queue_and_rollback() {
+        let account="c".repeat(64);
+        let principal=LocalPackagePrincipal{package_name:MYDL_PACKAGE.into(),uid:12345,signer_sha256:vec![MYCAL_SIGNER.into()]};
+        let owner=OwnDataDescriptor::from_principal(&principal).unwrap();
+        let reg=owner.registration(MYDL_RESOURCE.into(),"MyDL".into());
+        let key=ResourceKey{app_id:owner.namespace().into(),resource_id:reg.id};
+        let mut state=ServiceState{local_public_key:account.clone(),..Default::default()};
+        state.apps.push(AppRecord{id:key.app_id.clone(),display_name:MYDL_PACKAGE.into(),protocols:vec![]});
+        state.apps.push(AppRecord{id:"ordinary.other".into(),display_name:"ordinary.other".into(),protocols:vec![]});
+        state.resource_owners.insert(resource_entity_id(&key),account.clone());
+        let resource=ResourceRecord{key:key.clone(),display_name:reg.display_name,kind:reg.kind,public_key:"e".repeat(64),metadata:reg.metadata};
+        state.resources.push(resource.clone());
+        assert!(owner.check_current(&state,&account).is_ok());
+        assert!(ordinary_resource_event_owner_only(&state,&resource));
+        // Pre-existing foreign queue history is not rewritten/pruned.
+        push_event(&mut state,"ordinary.other",Event::ResourceChanged(resource.clone()));
+        let old_seq=state.next_event_sequence;let old_bytes=state.event_total_bytes;
+        let old_foreign=state.events.get("ordinary.other").unwrap().clone();
+        let rollback=broadcast_event_with_rollback(&mut state,Event::ResourceChanged(resource.clone()));
+        assert_eq!(state.next_event_sequence,old_seq+1);
+        assert_eq!(state.events.get(owner.namespace()).unwrap().len(),1);
+        assert_eq!(state.events.get("ordinary.other").unwrap(),&old_foreign);
+        restore_broadcast_events(&mut state,rollback);
+        assert_eq!(state.next_event_sequence,old_seq);assert_eq!(state.event_total_bytes,old_bytes);
+        assert!(!state.events.contains_key(owner.namespace()));
+        assert_eq!(state.events.get("ordinary.other").unwrap(),&old_foreign);
+        broadcast_event(&mut state,Event::ResourceChanged(resource.clone()));
+        assert_eq!(state.events.get(owner.namespace()).unwrap().len(),1);
+        assert_eq!(state.events.get("ordinary.other").unwrap(),&old_foreign);
+        // Exact malformed, foreign, duplicate, pending and shared negatives
+        // keep the original broadcast contract, including other app queues.
+        state.resource_owners.insert(resource_entity_id(&key),"d".repeat(64));
+        assert!(!ordinary_resource_event_owner_only(&state,&resource));
+        let rollback=broadcast_event_with_rollback(&mut state,Event::ResourceChanged(resource.clone()));
+        assert_eq!(state.events.get("ordinary.other").unwrap().len(),2);
+        restore_broadcast_events(&mut state,rollback);
+        state.resource_owners.insert(resource_entity_id(&key),account.clone());
+        state.pending_resource_deletions.push(key.clone());
+        assert!(!ordinary_resource_event_owner_only(&state,&resource));
+        state.pending_resource_deletions.clear();
+        state.resources.push(resource.clone());
+        assert!(!ordinary_resource_event_owner_only(&state,&resource));
+        state.resources.pop();
+        state.apps[0].protocols.push("foreign.protocol".into());
+        assert!(!ordinary_resource_event_owner_only(&state,&resource));
+        state.apps[0].protocols.clear();
+        state.resources[0].metadata.insert(OWNER_MARKER.into(),"bad".into());
+        assert!(!ordinary_resource_event_owner_only(&state,&state.resources[0]));
+        state.resources[0]=resource.clone();
+        state.groups.push(GroupRecord{id:"synthetic-group".into(),name:"Synthetic".into(),members:vec![],resources:vec![key],created_at:1});
+        assert!(!ordinary_resource_event_owner_only(&state,&resource));
+        state.groups.clear();
+        assert!(ordinary_resource_event_owner_only(&state,&resource));
     }
 }

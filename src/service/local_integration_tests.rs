@@ -1214,10 +1214,14 @@ async fn waiting_events_stop_after_revoke_without_replaying_or_exposing_hidden_r
     let owner = Arc::new(Owner::new(policy(1)));
     let child_service = service.clone();
     let child_owner = owner.clone();
+    // Hold State to force close after all three actual waiters register
+    // but before the queue check can acquire the original state.
+    let state_guard=service.state.lock().await;
     let waiter =
         tokio::spawn(async move { events::poll(&child_service, &child_owner, 0, 1, 30_000).await });
-    tokio::task::yield_now().await;
-    owner.open.store(false, Ordering::Release);
+    tokio::time::timeout(Duration::from_secs(2),owner.event_wait_registered.notified()).await.unwrap();
+    owner.close();
+    drop(state_guard);
     let response = tokio::time::timeout(Duration::from_secs(2), waiter)
         .await
         .unwrap()
@@ -1925,4 +1929,48 @@ async fn enrollment_control_grant_uses_original_package_role_and_exact_device(){
     assert!(owned_record_grant(&service,&state,&p.package_name,PEER,Role::Initiator).is_err());
     drop(state);
     close(service).await;
+}
+
+
+#[tokio::test]
+async fn reviewed_idle_event_wait_has_one_armed_wait_no_snapshot_and_exact_owner_wake() {
+    let(tmp,service)=fixture().await;
+    let owner=Arc::new(Owner::new(policy(1)));
+    let child_service=service.clone();let child_owner=owner.clone();
+    let waiter=tokio::spawn(async move{events::poll(&child_service,&child_owner,0,1,30_000).await});
+    tokio::time::timeout(Duration::from_secs(2),owner.event_wait_armed.notified()).await.unwrap();
+    // Longer than the old 50ms loop. Exact original owner has no new
+    // global/app event, so there must not be another armed wait.
+    assert!(tokio::time::timeout(Duration::from_millis(160),owner.event_wait_armed.notified()).await.is_err());
+    assert_eq!(owner.event_binding_snapshots.load(Ordering::Relaxed),0);
+    owner.close();
+    let result=tokio::time::timeout(Duration::from_secs(2),waiter).await.unwrap().unwrap();
+    assert!(matches!(result,Response::Error{..}));
+    let next=Arc::new(Owner::new(policy(2)));
+    let result=events::poll(&service,&next,0,1,70).await;
+    assert!(matches!(result,Response::Events(rows) if rows.is_empty()));
+    assert_eq!(next.event_binding_snapshots.load(Ordering::Relaxed),0);
+    close(service).await;drop(tmp);
+}
+
+
+#[tokio::test(flavor="current_thread")]
+async fn reviewed_wait_retires_on_actual_account_aba_without_periodic_recheck() {
+    let(tmp,service)=fixture().await;
+    let owner=Arc::new(Owner::new(policy(1)));
+    let child_service=service.clone();let child_owner=owner.clone();
+    let waiter=tokio::spawn(async move{events::poll(&child_service,&child_owner,0,1,30_000).await});
+    tokio::time::timeout(Duration::from_secs(2),owner.event_wait_armed.notified()).await.unwrap();
+    // Same-thread unconstrained transitions: no cooperative reschedule
+    // between the two real committed account mutations.
+    tokio::task::unconstrained(async{
+        service.set_local_public_key("f".repeat(64)).await.unwrap();
+        service.set_local_public_key(ACCOUNT.into()).await.unwrap();
+    }).await;
+    assert_eq!(service.state.lock().await.local_public_key,ACCOUNT);
+    assert!(owner.open.load(Ordering::Acquire)); // no broad policy closure
+    let result=tokio::time::timeout(Duration::from_secs(2),waiter).await.unwrap().unwrap();
+    assert!(matches!(result,Response::Error{..}));
+    assert_eq!(owner.event_binding_snapshots.load(Ordering::Relaxed),0);
+    close(service).await;drop(tmp);
 }

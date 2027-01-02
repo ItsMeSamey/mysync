@@ -14423,6 +14423,9 @@ impl CenteralService {
                 if let Some(generation) = &mut state.session_write_generation {
                     generation.advance();
                 }
+                // Wake existing reviewed event waiters after the actual
+                // committed account generation transition (including ABA).
+                self.local_integrations.notify_account_event_transition();
                 // Identity can change within one Provider lifetime. Invalidate
                 // old report handles even for A -> B -> A; do not rely on equality.
                 if let Ok(mut reports) = self.managed_runtime.reports.lock() {
@@ -24261,13 +24264,26 @@ struct BroadcastEventRollback {
     queues: Vec<BroadcastQueueRollback>,
 }
 
+// Only the proven private ordinary resource hint has an owner-only
+// recipient. All other event types retain their exact existing broadcast.
+fn ordinary_resource_event_owner<'a>(state: &ServiceState,event: &'a Event)->Option<&'a str>{
+    match event {
+        Event::ResourceChanged(resource)
+            if local_integration::own_data::ordinary_resource_event_owner_only(state,resource) =>
+                Some(resource.key.app_id.as_str()),
+        _=>None,
+    }
+}
+
 fn broadcast_event_with_rollback(state: &mut ServiceState, event: Event) -> BroadcastEventRollback {
     let rollback_sequence = state.next_event_sequence;
     let previous_total_bytes = state.event_total_bytes;
-    let mut queues = Vec::with_capacity(state.apps.len());
     let event_encoded_bytes = serialized_event_size(&event);
     let event = Arc::new(event);
+    let owner_only = ordinary_resource_event_owner(state,&event);
+    let mut queues = Vec::with_capacity(if owner_only.is_some(){1}else{state.apps.len()});
     for index in 0..state.apps.len() {
+        if owner_only.is_some_and(|owner|owner!=state.apps[index].id.as_str()){continue;}
         let app_id = state.apps[index].id.clone();
         let existed = state.events.contains_key(&app_id);
         let previous_bytes = state.event_bytes.get(&app_id).copied();
@@ -24614,7 +24630,9 @@ fn push_event(state: &mut ServiceState, app_id: &str, event: Event) {
 fn broadcast_event(state: &mut ServiceState, event: Event) {
     let event_encoded_bytes = serialized_event_size(&event);
     let event = Arc::new(event);
+    let owner_only = ordinary_resource_event_owner(state,&event);
     for index in 0..state.apps.len() {
+        if owner_only.is_some_and(|owner|owner!=state.apps[index].id.as_str()){continue;}
         let app_id = state.apps[index].id.clone();
         let Some(record) = next_event_record(state, Arc::clone(&event), event_encoded_bytes) else {
             return;

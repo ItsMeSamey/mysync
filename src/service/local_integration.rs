@@ -267,6 +267,13 @@ pub struct LocalPackageAuthorization {
 pub(super) struct Owner {
     policy: LocalIntegrationPolicy,
     open: AtomicBool,
+    event_closed: Notify,
+    #[cfg(test)]
+    event_wait_registered: Notify,
+    #[cfg(test)]
+    event_wait_armed: Notify,
+    #[cfg(test)]
+    event_binding_snapshots: std::sync::atomic::AtomicUsize,
     tasks: OwnedServiceTasks,
     slots: Arc<tokio::sync::Semaphore>,
     debt: StdMutex<Vec<String>>,
@@ -280,6 +287,13 @@ impl Owner {
         let keyboard=policy.scopes.contains(&LocalIntegrationScope::KeyboardSync);
         Self {
             open: AtomicBool::new(policy.status == LocalPolicyStatus::Active),
+            event_closed: Notify::new(),
+            #[cfg(test)]
+            event_wait_registered: Notify::new(),
+            #[cfg(test)]
+            event_wait_armed: Notify::new(),
+            #[cfg(test)]
+            event_binding_snapshots: std::sync::atomic::AtomicUsize::new(0),
             policy,
             tasks: OwnedServiceTasks::default(),
             slots: Arc::new(tokio::sync::Semaphore::new(MAX_IN_FLIGHT)),
@@ -291,7 +305,11 @@ impl Owner {
         }
     }
     fn close(&self) {
-        self.open.store(false, Ordering::Release);
+        // Exact original owner retirement wakes reviewed event waits once.
+        // Waiters register before checking open; closed owners never reopen.
+        if self.open.swap(false, Ordering::AcqRel) {
+            self.event_closed.notify_waiters();
+        }
         if let Some(closed)=&self.keyboard_closed{closed.send_replace(true);}
         // Poison still means closed admission; discard any unconsumed proof.
         self.keyboard_offers.lock().unwrap_or_else(|p|p.into_inner()).retire();
@@ -303,6 +321,7 @@ struct Slot {
 }
 pub(super) struct Runtime {
     closed: AtomicBool,
+    account_events_changed: Notify,
     controls: Mutex<()>,
     packages: StdMutex<BTreeMap<(String, String), Slot>>,
     cleanup: OwnedServiceTasks,
@@ -315,6 +334,7 @@ impl Runtime {
     pub(super) fn new() -> Self {
         Self {
             closed: AtomicBool::new(false),
+            account_events_changed: Notify::new(),
             controls: Mutex::new(()),
             packages: StdMutex::new(BTreeMap::new()),
             cleanup: OwnedServiceTasks::default(),
@@ -325,14 +345,20 @@ impl Runtime {
         }
     }
     pub(super) fn admission_closed(&self)->bool{self.closed.load(Ordering::Acquire)}
+    /// Original committed account transition only; callers capture and
+    /// compare the exact volatile generation, never just account equality.
+    pub(super) fn notify_account_event_transition(&self){
+        self.account_events_changed.notify_waiters();
+    }
     pub(super) fn close_admission(&self) {
         self.closed.store(true, Ordering::Release);
         self.resource_wake.close();
         self.keyboard_selection.lock().unwrap_or_else(|p|p.into_inner()).retire();
-        if let Ok(slots) = self.packages.lock() {
-            for slot in slots.values() {
-                slot.applied.close();
-            }
+        // Poison is still closed admission. Retain the exact existing owner
+        // Arcs long enough to notify their waiters; never mint new authority.
+        let slots=self.packages.lock().unwrap_or_else(|poisoned|poisoned.into_inner());
+        for slot in slots.values() {
+            slot.applied.close();
         }
     }
     pub(super) async fn shutdown(&self) -> Result<(), String> {

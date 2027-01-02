@@ -2,7 +2,7 @@
 //! Each reply is checked against the exact original request/owner/transport.
 //! Provider's existing roster limit (256) bounds the only variable metadata.
 //! Payload chunks use caller-provided buffer, at most one actual frame.
-use crate::{BodyHead,BodyScope,BodyObjectRef,ChildSelector,Id};
+use crate::{BodyHead,BodyScope,BodyObjectRef,ChildSelector,Id,TerminalReceipt,BodyReceipt,ChildReceipt};
 use crate::owned_body_local::{Token,MAX_BODY_CHUNK};
 use std::{collections::BTreeSet,io::{Read,Write}};
 const MAX_DEVICES:usize=256;
@@ -17,6 +17,7 @@ const MAX_DEVICES:usize=256;
     OpenHead{token:Token,head:BodyHead},
     OpenChild{token:Token,object:BodyObjectRef},
     Demand(Option<(Token,DemandSelector)>),
+    TerminalReceipt{token:Token,receipt:TerminalReceipt}, // original source owner, not a new read demand
     // Source transfer bytes follow exact header. Range completion is NOT
     // app durable import; a separate original app receipt is required.
     Chunk{token:Token,offset:u64,length:u32},
@@ -45,6 +46,7 @@ impl Reply{
             6=>Self::Demand(match read::<1>(input)?[0]{0=>None,kind@1..=3=>{let t=token(read(input)?)?;let s=match kind{1=>DemandSelector::Head(BodyHead::decode(&read::<144>(input)?)?),2=>DemandSelector::Child(BodyObjectRef::decode(&read::<216>(input)?)?),3=>DemandSelector::ChildByKey(ChildSelector::decode(&read::<176>(input)?)?),_=>unreachable!()};Some((t,s))},_=>return Err("owned body reply demand")}),
             7=>{let t=token(read(input)?)?;let offset=u64::from_be_bytes(read(input)?);let length=u32::from_be_bytes(read(input)?);if !chunk_valid(t,offset,length){return Err("owned body reply chunk");}Self::Chunk{token:t,offset,length}},
             8=>Self::RangeDone{token:token(read(input)?)?,next:u64::from_be_bytes(read(input)?)},
+            9=>{let t=token(read(input)?)?;let receipt=match read::<1>(input)?[0]{1=>TerminalReceipt::Head(BodyReceipt::decode(&read::<208>(input)?)?),2=>TerminalReceipt::Child(ChildReceipt::decode(&read::<280>(input)?)?),_=>return Err("owned terminal receipt kind")};Self::TerminalReceipt{token:t,receipt}},
             _=>return Err("owned body reply tag")
         })
     }
@@ -78,6 +80,7 @@ impl Reply{
                 DemandSelector::ChildByKey(c)=>{if !c.valid(){return Err("owned body reply demand");}b[1]=3;b[18..194].copy_from_slice(&c.canonical());194}}},
             Self::Chunk{token:t,offset,length}=>{if !chunk_valid(*t,*offset,*length){return Err("owned body reply chunk");}b[0]=7;b[1..17].copy_from_slice(t);b[17..25].copy_from_slice(&offset.to_be_bytes());b[25..29].copy_from_slice(&length.to_be_bytes());29},
             Self::RangeDone{token:t,next}=>{token(*t)?;b[0]=8;b[1..17].copy_from_slice(t);b[17..25].copy_from_slice(&next.to_be_bytes());25},
+            Self::TerminalReceipt{token:t,receipt}=>{token(*t)?;if !receipt.valid(){return Err("owned terminal receipt")}let mut row=[0u8;298];row[0]=9;row[1..17].copy_from_slice(t);let n=match receipt{TerminalReceipt::Head(r)=>{row[17]=1;row[18..226].copy_from_slice(&r.canonical());226},TerminalReceipt::Child(r)=>{row[17]=2;row[18..298].copy_from_slice(&r.canonical());298}};return write(output,&row[..n]);},
         };
         write(output,&b[..len])
     }
@@ -171,5 +174,44 @@ pub fn read_range(input:&mut impl Read,expected_token:Token,offset:u64,length:u3
         assert!(read_range(&mut rows.as_slice(),T,11,7,&mut buf,|_|Err("sink failed")).is_err());
         assert!(read_range(&mut rows.as_slice(),T,u64::MAX,7,&mut buf,|_|Ok(())).is_err());
         assert!(read_range(&mut rows.as_slice(),T,11,7,&mut [0;6],|_|Ok(())).is_err());
+    }
+}
+
+#[cfg(test)]mod terminal_receipt_tests{
+    use super::*;use crate::owned_body_local::LocalCommand;
+    #[test]fn exact_source_receipt_relay_and_confirmation_framing(){
+        let scope=BodyScope{account:[1;32],resource_incarnation:[2;32]};
+        let head=BodyHead{scope,writer:[3;32],revision:7,digest:[4;32],length:249};
+        let child=BodyObjectRef{catalog:head,child_key:[5;32],digest:[6;32],length:173};
+        let h=BodyReceipt{head,recipient:[7;32],durable_import:[8;32]};
+        let c=ChildReceipt{object:child,recipient:[7;32],durable_import:[8;32]};
+        let t=[9;16];
+        let mut digests=Vec::new();
+        for (receipt,kind,len) in [(TerminalReceipt::Head(h),1,226),(TerminalReceipt::Child(c),2,298)]{
+            assert!(receipt.valid());assert_eq!(receipt.catalog(),head);assert_eq!(receipt.recipient(),[7;32]);
+            let digest=receipt.confirmation_digest().unwrap();digests.push(digest);
+            let notice=Reply::TerminalReceipt{token:t,receipt};let mut bytes=Vec::new();
+            notice.write(&mut bytes).unwrap();assert_eq!(bytes.len(),len);assert_eq!(bytes[0],9);assert_eq!(bytes[17],kind);
+            for n in 0..bytes.len(){assert!(Reply::read(&mut &bytes[..n]).is_err());}
+            let mut bad=bytes.clone();bad[17]=0;assert!(Reply::read(&mut bad.as_slice()).is_err());
+            let mut bad=bytes.clone();bad[1..17].fill(0);assert!(Reply::read(&mut bad.as_slice()).is_err());
+            let mut bad=bytes.clone();bad[len-32..].fill(0);assert!(Reply::read(&mut bad.as_slice()).is_err());
+            Reply::Demand(None).write(&mut bytes).unwrap();let mut input=bytes.as_slice();
+            assert_eq!(Reply::read(&mut input),Ok(notice));assert_eq!(Reply::read(&mut input),Ok(Reply::Demand(None)));assert!(input.is_empty());
+            let confirm=LocalCommand::ConfirmReceipt(t,digest);let mut wire=Vec::new();confirm.write(&mut wire).unwrap();
+            assert_eq!(wire.len(),49);assert_eq!(wire[0],14);
+            for n in 0..wire.len(){assert!(LocalCommand::read(&mut &wire[..n]).is_err());}
+            let mut bad=wire.clone();bad[1..17].fill(0);assert!(LocalCommand::read(&mut bad.as_slice()).is_err());
+            let mut bad=wire.clone();bad[17..].fill(0);assert!(LocalCommand::read(&mut bad.as_slice()).is_err());
+            LocalCommand::NextDemand.write(&mut wire).unwrap();let mut input=wire.as_slice();
+            assert_eq!(LocalCommand::read(&mut input),Ok(confirm));assert_eq!(LocalCommand::read(&mut input),Ok(LocalCommand::NextDemand));assert!(input.is_empty());
+        }
+        assert_ne!(digests[0],digests[1]);
+        assert_ne!(digests[0],TerminalReceipt::Head(BodyReceipt{recipient:[11;32],..h}).confirmation_digest().unwrap());
+        assert_ne!(digests[0],TerminalReceipt::Head(BodyReceipt{durable_import:[12;32],..h}).confirmation_digest().unwrap());
+        assert_ne!(digests[1],TerminalReceipt::Child(ChildReceipt{object:BodyObjectRef{child_key:[13;32],..child},..c}).confirmation_digest().unwrap());
+        assert!(TerminalReceipt::Head(BodyReceipt{durable_import:[0;32],..h}).confirmation_digest().is_err());
+        assert!(Reply::TerminalReceipt{token:[0;16],receipt:TerminalReceipt::Head(h)}.write(&mut Vec::new()).is_err());
+        assert!(LocalCommand::ConfirmReceipt(t,[0;32]).write(&mut Vec::new()).is_err());
     }
 }

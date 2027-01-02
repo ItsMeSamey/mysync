@@ -355,3 +355,27 @@ use super::*;
  assert!(OperationFeed::decode(&OperationFeed{upper:0,..feed}.canonical()).is_err());let empty=OperationFeed{scope,writer,checkpoint:None,upper:0,chain:genesis};assert_eq!(OperationFeed::decode(&empty.canonical()),Ok(empty));let mut bad=empty.canonical();bad[97]=1;assert!(OperationFeed::decode(&bad).is_err());
 }
 }
+
+/// Source-facing relay of the original recipient's typed durable import.
+/// Structural only; actual recipient/owner/generation and application
+/// persistence are separately verified by the original authenticated actor.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum TerminalReceipt{Head(BodyReceipt),Child(ChildReceipt)}
+impl TerminalReceipt{
+    pub fn catalog(self)->BodyHead{match self{Self::Head(r)=>r.head,Self::Child(r)=>r.object.catalog}}
+    pub fn recipient(self)->Id{match self{Self::Head(r)=>r.recipient,Self::Child(r)=>r.recipient}}
+    pub fn valid(self)->bool{match self{
+        Self::Head(r)=>BodyReceipt::decode(&r.canonical())==Ok(r),
+        Self::Child(r)=>ChildReceipt::decode(&r.canonical())==Ok(r),
+    }}
+    /// Exact original receipt binding for the local source confirmation.
+    /// The actor independently binds its owner-generated local token and live
+    /// owner/peer generation; this digest is not application proof by itself.
+    pub fn confirmation_digest(self)->Result<Id,&'static str>{
+        if !self.valid(){return Err("owned terminal receipt")}
+        let mut h=Sha256::new();h.update(b"MySync app-owned terminal receipt relay v1\0");
+        match self{Self::Head(r)=>{h.update([1]);h.update(r.canonical())},
+            Self::Child(r)=>{h.update([2]);h.update(r.canonical())}}
+        Ok(h.finalize().into())
+    }
+}

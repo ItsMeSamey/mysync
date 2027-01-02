@@ -269,97 +269,79 @@ class TransferSafStorageTest {
         assertFalse(privateStage(other).parentFile!!.exists())
     }
 
-    @Test fun savedButUnsyncedSafDestinationRetainsPrivateCopy() {
-        val bytes = "readback is not a durability proof".toByteArray()
+    @Test fun savedGenericSafWithoutFsyncReleasesTerminalStage() {
+        val bytes = "verified destination bytes".toByteArray()
         val b = binding(bytes)
         val destination = provider.document("unsynced", "received.txt", ByteArray(0))
-        val unsupported = SafTransferStorage(context) {
-            throw ErrnoException("fsync", OsConstants.EINVAL)
-        }
+        val unsupported = SafTransferStorage(context) { throw ErrnoException("fsync", OsConstants.EINVAL) }
         unsupported.receive(b).use {
-            it.chooseNewDestination(destination, flags)
-            it.append(0, bytes)
-            assertEquals(destination.toString(), it.finish().uri)
-            assertTrue(it.committed)
+            it.chooseNewDestination(destination, flags); it.append(0, bytes)
+            assertEquals(destination.toString(), it.finish().uri); assertTrue(it.committed)
         }
         assertArrayEquals(bytes, provider.file(destination).readBytes())
-        assertArrayEquals(bytes, privateStage(b).readBytes())
-        assertTrue(unsupported.hasCommittedReceipt(b))
-        // Existing duplicates are only retired by an explicit exact-owner
-        // maintenance action. Changed destination or owner retains the bytes.
-        provider.file(destination).writeText("user changed destination")
-        SafTransferStorage(context).receive(b).use {
-            assertFalse(it.retireHistoricalSavedDuplicate { false })
-            assertFalse(it.retireHistoricalSavedDuplicate { true })
-        }
-        assertArrayEquals(bytes, privateStage(b).readBytes())
-        provider.file(destination).writeBytes(bytes)
-        // Retirement during the final durability barrier must not delete
-        // the still-owned exact stage despite an otherwise valid destination.
-        var ownerCurrent = true
-        val retiring = SafTransferStorage(context) { fd ->
-            android.system.Os.fsync(fd)
-            ownerCurrent = false
-        }
-        retiring.receive(b).use {
-            assertFalse(it.retireHistoricalSavedDuplicate { ownerCurrent })
-        }
-        assertArrayEquals(bytes, privateStage(b).readBytes())
-        SafTransferStorage(context).receive(b).use {
-            assertTrue(it.retireHistoricalSavedDuplicate { true })
-        }
-        assertFalse(privateStage(b).exists())
-        assertArrayEquals(bytes, provider.file(destination).readBytes())
+        assertFalse(privateStage(b).exists()); assertTrue(unsupported.hasCommittedReceipt(b))
     }
 
-    @Test fun remappedProviderInodeDuringRetirementFsyncRetainsOriginalStage() {
-        val bytes = "same bytes but replaced provider inode".toByteArray()
-        val b = binding(bytes)
-        val destination = provider.document("remap-during-sync", "received.txt", ByteArray(0))
-        var syncs = 0
-        val original = provider.file(destination)
-        val old = File(original.parentFile, "previous-inode")
-        val remapping = SafTransferStorage(context) { fd ->
-            android.system.Os.fsync(fd)
-            if (++syncs == 2) {
-                assertTrue(original.renameTo(old))
-                original.writeBytes(bytes)
-            }
+    @Test fun terminalUnlinkInterruptionRecoversWithoutOpeningDestinationOrRewritingReceipt() {
+        val bytes = "saved despite interrupted cleanup".toByteArray(); val b = binding(bytes)
+        val uri = provider.document("after-saved-interrupt", "received.txt", ByteArray(0))
+        val interrupted = SafTransferStorage(context, beforeTerminalUnlink = { error("simulated stop after journal") })
+        interrupted.receive(b).use {
+            it.chooseNewDestination(uri, flags); it.append(0, bytes); it.finish(); assertTrue(it.committed)
         }
-        remapping.receive(b).use {
-            it.chooseNewDestination(destination, flags); it.append(0, bytes)
-            assertEquals(destination.toString(), it.finish().uri)
-            assertTrue(it.committed)
+        val stage = privateStage(b); val journal = File(stage.parentFile, "journal.json")
+        val receipt = journal.readBytes(); assertArrayEquals(bytes, stage.readBytes())
+        val writes = provider.writes
+        provider.file(uri).delete()
+        provider.beforeReadOpen = { error("Terminal recovery must not open destination") }
+        SafTransferStorage(context).receive(b).use { assertTrue(it.committed); it.finish() }
+        assertFalse(stage.exists()); assertArrayEquals(receipt, journal.readBytes()); assertEquals(writes, provider.writes)
+        SafTransferStorage(context).receive(b).use { assertTrue(it.committed); it.finish() }
+        assertFalse(stage.exists())
+    }
+
+    @Test fun terminalStageSymlinkIsNeverUnlinked() {
+        val bytes = "protected exact stage".toByteArray(); val b = binding(bytes)
+        val uri = provider.document("terminal-symlink", "received.txt", ByteArray(0))
+        val interrupted = SafTransferStorage(context, beforeTerminalUnlink = { error("simulated stop after journal") })
+        interrupted.receive(b).use { it.chooseNewDestination(uri, flags); it.append(0, bytes); it.finish() }
+        val stage = privateStage(b); val other = File(stage.parentFile, "separate")
+        assertTrue(stage.renameTo(other))
+        java.nio.file.Files.createSymbolicLink(stage.toPath(), other.toPath())
+        SafTransferStorage(context).receive(b).use {
+            assertTrue(it.committed); assertFalse(it.retireHistoricalSavedDuplicate(stillCurrent = { true }))
         }
-        assertTrue(syncs >= 2)
-        assertArrayEquals(bytes, original.readBytes())
-        assertArrayEquals(bytes, old.readBytes())
-        assertArrayEquals(bytes, privateStage(b).readBytes())
+        assertTrue(java.nio.file.Files.isSymbolicLink(stage.toPath())); assertArrayEquals(bytes, other.readBytes())
+        assertArrayEquals(bytes, provider.file(uri).readBytes())
+    }
+
+    @Test fun openedTerminalStageReplacedBySameSizeRegularFileIsNeverUnlinked() {
+        val bytes = "protected exact stage".toByteArray(); val b = binding(bytes)
+        val uri = provider.document("terminal-replaced", "received.txt", ByteArray(0))
+        val stage = privateStage(b); val original = File(stage.parentFile, "original-stage")
+        val replacement = bytes.map { (it.toInt() xor 1).toByte() }.toByteArray()
+        val changed = SafTransferStorage(context, beforeTerminalUnlink = {
+            assertTrue(stage.renameTo(original)); stage.writeBytes(replacement)
+        })
+        changed.receive(b).use {
+            it.chooseNewDestination(uri, flags); it.append(0, bytes); it.finish(); assertTrue(it.committed)
+        }
+        assertArrayEquals(bytes, original.readBytes()); assertArrayEquals(replacement, stage.readBytes())
+        assertArrayEquals(bytes, provider.file(uri).readBytes())
+        val journal = File(stage.parentFile, "journal.json"); val receipt = journal.readBytes()
+        assertTrue(changed.hasCommittedReceipt(b)); assertArrayEquals(receipt, journal.readBytes())
     }
 
     @Test
     @Config(sdk = [28], shadows = [DirectoryChannelShadowLinux::class, DirectoryChannelShadowBlockGuardOs::class])
-    fun legacyPublishedPathReplacedWithSymlinkRetainsStage() {
-        val bytes = "legacy exact bytes".toByteArray()
-        val b = ownBinding(bytes)
-        val unsupported = SafTransferStorage(context) {
-            throw ErrnoException("fsync", OsConstants.EINVAL)
-        }
-        val saved = unsupported.receive(b).use { stage ->
-            stage.prepareAutomatic(autoOwner(), "legacy", localDevice) { false }
-            stage.append(0, bytes)
-            stage.finish()
-        }
+    fun legacyPublishedPathIsNotReopenedAfterTerminalReceipt() {
+        val bytes = "legacy exact bytes".toByteArray(); val b = ownBinding(bytes)
+        val interrupted = SafTransferStorage(context, beforeTerminalUnlink = { error("simulated stop after journal") })
+        val saved = interrupted.receive(b).use { it.prepareAutomatic(autoOwner(), "legacy", localDevice) { false }; it.append(0, bytes); it.finish() }
         val target = File(checkNotNull(Uri.parse(saved.uri).path))
-        val original = File(checkNotNull(target.parentFile), "original-retained")
-        assertTrue(target.renameTo(original))
-        java.nio.file.Files.createSymbolicLink(target.toPath(), original.toPath())
-        SafTransferStorage(context).receive(b).use {
-            assertFalse(it.retireHistoricalSavedDuplicate { true })
-        }
-        assertArrayEquals(bytes, privateStage(b).readBytes())
-        assertArrayEquals(bytes, original.readBytes())
-        assertTrue(java.nio.file.Files.isSymbolicLink(target.toPath()))
+        assertTrue(target.delete())
+        SafTransferStorage(context).receive(b).use { assertTrue(it.retireHistoricalSavedDuplicate(stillCurrent = { true })) }
+        assertFalse(privateStage(b).exists()); assertFalse(target.exists())
     }
 
     @Test fun completedOutgoingChangedPrivateStageIsRetained() {
@@ -751,30 +733,25 @@ class TransferSafStorageTest {
     }
 
 
-    @Test fun automaticMediaFinalFsyncFailureReportsExactCategoryAndRetainsStage() {
+    @Test fun automaticMediaTerminalSaveRetiresWithoutSecondFsyncOrReopening() {
         org.robolectric.shadows.ShadowEnvironment.setExternalStorageState(android.os.Environment.MEDIA_MOUNTED)
-        val media = automaticMedia()
-        val bytes = "isolated automatic final durability diagnostic".toByteArray(); val b = ownBinding(bytes)
-        val categories = mutableListOf<String>(); var syncs = 0
-        val diagnostic = SafTransferStorage(context, retirementDiagnostic = { categories.add(it) }) { fd ->
-            if (++syncs == 2) throw ErrnoException("synthetic final fsync", OsConstants.EBADF)
-            android.system.Os.fsync(fd)
+        val media = automaticMedia(); val bytes = "published exact bytes".toByteArray(); val b = ownBinding(bytes)
+        var syncs = 0
+        val tested = SafTransferStorage(context) { fd -> ++syncs; android.system.Os.fsync(fd) }
+        tested.receive(b).use {
+            it.prepareAutomatic(autoOwner(), "diagnostic", localDevice) { false }
+            it.append(0, bytes); assertNotNull(it.finish().uri); assertTrue(it.committed)
         }
-        diagnostic.receive(b).use { stage ->
-            stage.prepareAutomatic(autoOwner(), "diagnostic", localDevice) { false }
-            stage.append(0, bytes); assertNotNull(stage.finish().uri); assertTrue(stage.committed)
-        }
-        assertEquals(2, syncs); assertEquals(listOf("destination-fsync errno=${OsConstants.EBADF}"), categories)
-        assertArrayEquals(bytes, privateStage(b).readBytes()); assertArrayEquals(bytes, media.file.readBytes())
-        assertTrue(diagnostic.hasCommittedReceipt(b)); assertFalse(media.pending)
+        assertEquals(1, syncs); assertFalse(privateStage(b).exists()); assertArrayEquals(bytes, media.file.readBytes())
+        assertFalse(media.pending); assertTrue(tested.hasCommittedReceipt(b))
     }
 
-    @Test fun oneShotSavedReclaimResumesAfterOwnerRetirementAndNeverRescansAfterCompletion() {
+    @Test fun coldOwnerReclaimResumesAfterRetirementAndRecoversLaterCrash() {
         val bytes = "verified duplicate bytes".toByteArray()
         val first = binding(bytes)
         val second = first.copy(offer = first.offer.copy(id = "3".repeat(32)))
         val pending = first.copy(offer = first.offer.copy(id = "4".repeat(32)))
-        val unsupported = SafTransferStorage(context) { throw ErrnoException("fsync", OsConstants.EINVAL) }
+        val unsupported = SafTransferStorage(context, beforeTerminalUnlink = { error("simulated crash") })
         listOf(first, second).forEachIndexed { index, b ->
             val uri = provider.document("maintenance-$index", "received.txt", ByteArray(0))
             unsupported.receive(b).use { stage ->
@@ -810,115 +787,17 @@ class TransferSafStorageTest {
         }
         assertFalse(privateStage(first).exists()); assertFalse(privateStage(second).exists())
         assertArrayEquals(bytes, privateStage(pending).readBytes())
-        // Completed exact device/policy marker refuses a new directory scan,
-        // even if a future unresolved stage appears; explicit owner retry remains.
+        // A later process loss after saved is recovered on the next cold owner,
+        // even though the previous owner completed its one idle pass.
         val later = first.copy(offer = first.offer.copy(id = "5".repeat(32)))
         val uri = provider.document("maintenance-later", "received.txt", ByteArray(0))
         unsupported.receive(later).use { it.chooseNewDestination(uri, flags);it.append(0, bytes);it.finish() }
         assertTrue(privateStage(later).exists())
-        assertNull(SafTransferStorage(context).beginSavedReclaim(owner, first.appId, localDevice) { true })
-        assertArrayEquals(bytes, privateStage(later).readBytes())
-    }
-
-    private fun ctimeShifted(value: android.system.StructStat): android.system.StructStat {
-        val original = value.st_ctim
-        val changed = android.system.StructTimespec(original.tv_sec,
-            (original.tv_nsec + 1L) % 1_000_000_000L)
-        return android.system.StructStat(value.st_dev, value.st_ino, value.st_mode, value.st_nlink,
-            value.st_uid, value.st_gid, value.st_rdev, value.st_size, value.st_atim,
-            value.st_mtim, changed, value.st_blksize, value.st_blocks)
-    }
-
-    private enum class CtimeCase { Stable, Settles, ContentChanged, CtimeContinues, RowChanged, InodeReplaced, VolumeChanged, NullPending, Trashed }
-    private fun mediaCtimeCase(case: CtimeCase) {
-        org.robolectric.shadows.ShadowEnvironment.setExternalStorageState(android.os.Environment.MEDIA_MOUNTED)
-        val media = automaticMedia()
-        val bytes = "exact staged opaque content".toByteArray(); val b = ownBinding(bytes)
-        val categories = mutableListOf<String>(); var stats = 0; var versionCalls = 0; var syncs = 0
-        var original: android.system.StructStat? = null
-        media.onWitnessQuery = {
-            if (case == CtimeCase.RowChanged && media.witnessQueries == 2) media.generationModified++
-            if (case == CtimeCase.NullPending) media.nullPendingWitness = true
-            if (case == CtimeCase.Trashed) media.trashedWitness = true
-            if (case == CtimeCase.InodeReplaced && media.witnessQueries == 1) {
-                assertTrue(media.file.renameTo(File(media.file.parentFile, "original-media-inode")))
-                media.file.writeBytes(bytes)
-            }
+        SafTransferStorage(context).beginSavedReclaim(owner, first.appId, localDevice) { true }!!.use { cursor ->
+            var complete = false; var steps = 0
+            while (!complete) { complete = cursor.step({ true }, { true }) is SavedReclaimStep.Complete; check(++steps <= 4) }
         }
-        val tested = SafTransferStorage(context, retirementDiagnostic = { categories.add(it) },
-            savedDestinationStat = { fd ->
-                val actual = android.system.Os.fstat(fd); stats++
-                when {
-                    stats == 1 && case != CtimeCase.Stable -> {
-                        original = actual
-                        ctimeShifted(actual)
-                    }
-                    stats == 2 && case == CtimeCase.ContentChanged -> {
-                        // Real equal-length different bytes, with the exact
-                        // ctime-only observation modeled before re-read.
-                        media.file.writeBytes(bytes.map { (it.toInt() xor 1).toByte() }.toByteArray())
-                        checkNotNull(original)
-                    }
-                    stats == 3 && case == CtimeCase.CtimeContinues -> ctimeShifted(actual)
-                    else -> actual
-                }
-            }, savedMediaVersion = {
-                versionCalls++
-                if (case == CtimeCase.VolumeChanged && versionCalls >= 3) "new-fixture-volume" else "fixture-volume"
-            }) { fd -> syncs++; android.system.Os.fsync(fd) }
-        tested.receive(b).use { stage ->
-            stage.prepareAutomatic(autoOwner(), "ctime-fixture", localDevice) { false }
-            stage.append(0, bytes); assertNotNull(stage.finish().uri); assertTrue(stage.committed)
-        }
-        assertTrue(tested.hasCommittedReceipt(b)); assertFalse(media.pending)
-        if (case == CtimeCase.Stable || case == CtimeCase.Settles) {
-            assertFalse(privateStage(b).exists()); assertTrue(categories.isEmpty())
-            assertEquals(2, syncs); assertArrayEquals(bytes, media.file.readBytes())
-            if (case == CtimeCase.Stable) {
-                assertEquals(4, stats); assertEquals(0, versionCalls); assertEquals(0, media.witnessQueries)
-            } else {
-                assertEquals(7, stats); assertEquals(4, versionCalls); assertEquals(2, media.witnessQueries)
-            }
-        } else {
-            assertArrayEquals(bytes, privateStage(b).readBytes())
-            assertEquals(1, categories.size)
-            when(case) {
-                CtimeCase.ContentChanged -> assertEquals("destination-ctime-revalidation-hash", categories.single())
-                CtimeCase.CtimeContinues -> assertEquals("destination-ctime-revalidation-stat fields=ctime", categories.single())
-                CtimeCase.RowChanged, CtimeCase.VolumeChanged -> assertEquals("destination-ctime-row-after", categories.single())
-                CtimeCase.NullPending, CtimeCase.Trashed -> assertEquals("destination-ctime-row-before", categories.single())
-                CtimeCase.InodeReplaced -> assertTrue(categories.single().startsWith("destination-ctime-revalidation-stat"))
-                else -> error("unexpected fixture case")
-            }
-        }
-        assertEquals(1, media.inserts); assertEquals(1, media.writes); assertEquals(1, media.updates)
-    }
-
-    @Test fun mediaStableRetirementDoesNotRequeryOrRehash() = mediaCtimeCase(CtimeCase.Stable)
-    @Test fun ownedPublishedMediaCtimeOnlySettlesWithOneExactRevalidation() = mediaCtimeCase(CtimeCase.Settles)
-    @Test fun ownedPublishedMediaCtimeOnlySameSizeContentChangeRetainsStage() = mediaCtimeCase(CtimeCase.ContentChanged)
-    @Test fun ownedPublishedMediaContinuedCtimeChangeRetainsStage() = mediaCtimeCase(CtimeCase.CtimeContinues)
-    @Test fun ownedPublishedMediaGenerationChangeRetainsStage() = mediaCtimeCase(CtimeCase.RowChanged)
-    @Test fun ownedPublishedMediaReplacedInodeRetainsStage() = mediaCtimeCase(CtimeCase.InodeReplaced)
-    @Test fun ownedPublishedMediaVolumeVersionChangeRetainsStage() = mediaCtimeCase(CtimeCase.VolumeChanged)
-    @Test fun ownedPublishedMediaNullPendingWitnessRetainsStage() = mediaCtimeCase(CtimeCase.NullPending)
-    @Test fun ownedPublishedMediaTrashedWitnessRetainsStage() = mediaCtimeCase(CtimeCase.Trashed)
-
-    @Test fun genericSafCtimeOnlyDoesNotUseOwnedMediaRevalidation() {
-        val bytes = "generic exact content".toByteArray(); val b = binding(bytes)
-        val uri = provider.document("generic-ctime", "received.txt", ByteArray(0))
-        var stats = 0; val categories = mutableListOf<String>()
-        val tested = SafTransferStorage(context, retirementDiagnostic = { categories.add(it) },
-            savedDestinationStat = { fd ->
-                val actual = android.system.Os.fstat(fd)
-                if (++stats == 1) ctimeShifted(actual) else actual
-            }, savedMediaVersion = { error("Generic SAF must never query MediaStore") })
-        tested.receive(b).use { stage ->
-            stage.chooseNewDestination(uri, flags); stage.append(0, bytes)
-            assertEquals(uri.toString(), stage.finish().uri); assertTrue(stage.committed)
-        }
-        assertEquals(2, stats); assertEquals(listOf("destination-stat-after-read fields=ctime"), categories)
-        assertArrayEquals(bytes, privateStage(b).readBytes()); assertArrayEquals(bytes, provider.file(uri).readBytes())
+        assertFalse(privateStage(later).exists()); assertArrayEquals(bytes, privateStage(pending).readBytes())
     }
 
     @Test fun savedIdentityDiagnosticNamesOnlyExactChangedFieldsAndIgnoresAtime() {

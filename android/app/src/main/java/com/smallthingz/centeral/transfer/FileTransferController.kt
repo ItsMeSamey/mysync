@@ -1127,7 +1127,7 @@ internal class FileTransferController(
             current.entries.none { it.incoming && it.incomingSessionOpen }
 
     /** A single event-driven continuation at a time, only on original idle
-     * worker. No timer or per-start completed-directory scan. Real incoming
+     * worker. No timer; one cold-owner stage-name scan, not a repeated poll. Real incoming
      * or UI work queued before continuation wins the serial worker. */
     private fun maybeScheduleStartupReclaim() {
         if (!startupSavedReclaim || startupReclaimFinished || startupReclaimQueued || !startupReclaimIdle()) return

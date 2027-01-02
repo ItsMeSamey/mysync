@@ -77,8 +77,7 @@ internal class PendingDocumentCommitException(val documentUri: String, cause: Th
 /** All destination paths remain opaque SAF URIs. Only private staging uses java.io.File. */
 internal class SafTransferStorage(context: Context,
     private val retirementDiagnostic: (String) -> Unit = { android.util.Log.w("MySyncTransfer", "stage-retirement deferred: $it") },
-    private val savedDestinationStat: (FileDescriptor) -> android.system.StructStat = { Os.fstat(it) },
-    private val savedMediaVersion: (() -> String)? = null,
+    private val beforeTerminalUnlink: () -> Unit = {},
     private val syncProviderDescriptor: (FileDescriptor) -> Unit = { Os.fsync(it) }) {
     private val context = context.applicationContext
     private val resolver = this.context.contentResolver
@@ -279,11 +278,9 @@ internal class SafTransferStorage(context: Context,
         }
     }
 
-    /** One explicit policy-version pass after verified original app/account/device
-     * idle activation. Marker is tiny, private and durable; a completed marker
-     * never opens the directory stream again. Unfinished process loss safely
-     * restarts the single pass; already retired receipts have no body to hash.
-     */
+    /** One owner-idle startup pass; no timer or periodic scan. The marker
+     * records completion but does not suppress recovery of a later process
+     * loss after the terminal receipt and before stage unlink. */
     fun beginSavedReclaim(owner: TransferOwner, appId: String, localDevice: String,
         stillCurrent: () -> Boolean): SavedReclaimCursor? {
         check(stillCurrent() && Regex("[0-9a-f]{64}").matches(owner.accountId) &&
@@ -300,8 +297,7 @@ internal class SafTransferStorage(context: Context,
                     saved.get("schema") == 1 && saved.transferString("account") == owner.accountId &&
                     saved.transferString("device") == localDevice && saved.transferString("app") == appId &&
                     listOf("retired","bytes","retained","uncertain").all { saved.transferLong(it) >= 0 })
-                lock.close()
-                return null
+                // A new controller startup also recovers later crash-after-saved stages.
             }
             check(stillCurrent())
             val directories = Files.newDirectoryStream(root.toPath(), "in-*")
@@ -434,7 +430,7 @@ internal class SafTransferStorage(context: Context,
                         journal.transferString("prefix_sha256") == binding.offer.sha256)
                     requirePrivateFile(stage); check(stage.length() == nextOffset)
                     prefix = MessageDigest.getInstance("SHA-256")
-                } else if (state == "saved" && !Files.exists(stage.toPath(), LinkOption.NOFOLLOW_LINKS)) {
+                } else if (state == "saved") {
                     // A saved receipt is the terminal authority. Resume/duplicate
                     // acknowledgment needs no private payload, and never recreates it.
                     check(nextOffset == binding.offer.size &&
@@ -584,18 +580,22 @@ internal class SafTransferStorage(context: Context,
             checkOpen()
             val automatic = checkedAutomatic(journal)
             if (automatic != null && automatic.transferString("kind") != "existing") {
-                if (committed) return@ioOperation SavedDocument(checkNotNull(destinationUri), journal.getString("destination_name"))
+                if (committed) {
+                    retireTerminalStage(stop)
+                    return@ioOperation SavedDocument(checkNotNull(destinationUri), journal.getString("destination_name"))
+                }
                 check(nextOffset == binding.offer.size && hashFile(stage, binding.offer.size, stop).second == binding.offer.sha256) {
                     "Received automatic file checksum differs or is incomplete"
                 }
                 return@ioOperation finishAutomatic(io, stop)
             }
             val uri = Uri.parse(destinationUri ?: error("Choose a new destination document first"))
-            if (committed) return@ioOperation SavedDocument(uri.toString(), journal.getString("destination_name"))
+            if (committed) {
+                retireTerminalStage(stop)
+                return@ioOperation SavedDocument(uri.toString(), journal.getString("destination_name"))
+            }
             check(nextOffset == binding.offer.size) { "Transfer is incomplete" }
             check(hashFile(stage, binding.offer.size, stop).second == binding.offer.sha256) { "Received file checksum differs" }
-            var destinationSynced = false
-            var notSyncedReason = "generic-recovered-commit"
             if (!pendingCommit) {
                 requireEmptyDocument(uri, io)
                 checkCancellation(stop)
@@ -608,7 +608,6 @@ internal class SafTransferStorage(context: Context,
                     io.track(ParcelFileDescriptor.AutoCloseOutputStream(descriptor)).use { output ->
                         val stat = runCatching { Os.fstat(descriptor.fileDescriptor) }.getOrNull()
                         val regular = stat != null && OsConstants.S_ISREG(stat.st_mode)
-                        notSyncedReason = if (regular) "generic-initial-fsync" else "generic-initial-nonregular-or-stat"
                         if (regular) check(stat.st_size == 0L) { "Destination is no longer empty" }
                         FileInputStream(stage).use { input ->
                             val buffer = ByteArray(MAX_TRANSFER_CHUNK)
@@ -624,11 +623,9 @@ internal class SafTransferStorage(context: Context,
                         if (regular) {
                             try {
                                 syncProviderDescriptor(descriptor.fileDescriptor)
-                                destinationSynced = true
                             }
                             catch (error: ErrnoException) {
                                 if (error.errno !in setOf(OsConstants.EINVAL, OsConstants.ENOSYS, OsConstants.EOPNOTSUPP)) throw error
-                                notSyncedReason = "generic-initial-fsync errno=${error.errno}"
                             }
                         }
                     }
@@ -646,10 +643,9 @@ internal class SafTransferStorage(context: Context,
                 }
                 val name = documentName(uri, io).ifBlank { journal.getString("destination_name") }
                 checkpoint(copyJournal().put("state", "saved").put("destination_name", name))
-                // Generic SAF may be a pipe or decline fsync. Readback alone
-                // does not prove durable storage; retain the private copy.
-                if (destinationSynced) retireSavedStage(uri, io, stop)
-                else noteRetirement(notSyncedReason)
+                // Exact readback and durable terminal receipt transfer ownership
+                // to the destination; the service is not a second backup store.
+                retireTerminalStage(stop)
                 return@ioOperation SavedDocument(uri.toString(), name)
             } catch (failure: Throwable) {
                 throw PendingDocumentCommitException(uri.toString(), failure)
@@ -751,10 +747,7 @@ internal class SafTransferStorage(context: Context,
             check(!row.pending && row.name != pendingName && validTransferFileName(row.name)) { "Downloads publication is unconfirmed" }
             checkReadback(openInput(uri, io), stop)
             autoCheckpoint("published", destination = uri, saved = true, name = row.name)
-            // A recovered "writing" checkpoint may predate the original
-            // fsync. Demand a real final regular descriptor durability
-            // barrier even on a recovered publication before retiring.
-            retireSavedStage(uri, io, stop)
+            retireTerminalStage(stop)
             return SavedDocument(uri.toString(), row.name)
         }
 
@@ -824,175 +817,39 @@ internal class SafTransferStorage(context: Context,
             autoCheckpoint("published", destination = uri, saved = true, name = name)
             // After durable publication retire only our exact temp hardlink; no user file is removed.
             if (same(temp)) { Os.remove(temp.path); syncPrivateDirectory(root) }
-            retireSavedStage(uri, io, stop)
+            retireTerminalStage(stop)
             return SavedDocument(uri.toString(), name)
         }
 
-        // Called with the original private transfer owner lock, only after
-        // a durable exact saved receipt and verified durable destination.
-        // Cleanup failure never converts a successful save back into a write.
-        // The extra retirement proof is separate from the established save
-        // readback. A failure here retains the stage, not a failed/replayed save.
-        // Hash, actual fsync, and pre/post identity MUST name one regular FD.
-        private fun verifyAndSyncSavedDestination(uri: Uri, io: OwnedIo, stop: () -> Boolean, finalOwner: () -> Boolean): Boolean {
-            var category = "destination-initial"
-            try {
-                fun verify(fd: FileDescriptor, input: FileInputStream): SavedDestinationProof {
-                    category = "destination-fstat-before"
-                    var before = savedDestinationStat(fd)
-                    category = "destination-file-shape"
-                    check(OsConstants.S_ISREG(before.st_mode) && before.st_size == binding.offer.size)
-                    category = "destination-hash"
-                    check(hashStream(input, binding.offer.size, stop).second == binding.offer.sha256)
-                    category = "destination-stat-after-read"
-                    val firstRead = savedDestinationStat(fd)
-                    val readMask = savedIdentityMismatchMask(before, firstRead)
-                    var witness: PublishedMediaWitness? = null
-                    if (readMask != 0) {
-                        category += " fields=" + savedIdentityMismatchFields(readMask)
-                        // The native MediaStore/FUSE read can observe a delayed
-                        // metadata ctime change after publication. ctime alone
-                        // is not proof of harmlessness: require a new exact
-                        // stable content proof on this same opened FD, once.
-                        // Only our durable owned published Downloads row on a
-                        // platform exposing row generation/version may use it.
-                        val auto = checkedAutomatic(journal)
-                        if (android.os.Build.VERSION.SDK_INT < 30 || readMask != SAVED_IDENTITY_CTIME ||
-                            auto == null || auto.transferString("kind") != "media" ||
-                            auto.transferString("phase") != "published") error("Saved destination identity changed")
-                        category = "destination-ctime-row-before"
-                        witness = ownedPublishedMediaWitness(uri, io)
-                        checkCancellation(stop)
-                        category = "destination-ctime-revalidation-seek"
-                        check(input.channel.position(0).position() == 0L)
-                        category = "destination-ctime-revalidation-hash"
-                        check(hashStream(input, binding.offer.size, stop).second == binding.offer.sha256)
-                        category = "destination-ctime-revalidation-stat"
-                        val retryMask = savedIdentityMismatchMask(firstRead, savedDestinationStat(fd))
-                        if (retryMask != 0) {
-                            category += " fields=" + savedIdentityMismatchFields(retryMask)
-                            error("Saved destination identity changed")
-                        }
-                        before = firstRead
-                    }
-                    category = "destination-fsync"
-                    syncProviderDescriptor(fd)
-                    category = "destination-stat-after-fsync"
-                    val after = savedDestinationStat(fd)
-                    val syncMask = savedIdentityMismatchMask(before, after)
-                    if (syncMask != 0) {
-                        category += " fields=" + savedIdentityMismatchFields(syncMask)
-                        error("Saved destination identity changed")
-                    }
-                    checkCancellation(stop)
-                    return SavedDestinationProof(after, witness)
-                }
-                if (uri.scheme == "file") {
-                    val file = File(checkNotNull(uri.path))
-                    category = "legacy-destination-identity"
-                    val original = legacyStat(file)
-                    val auto = automaticRecord()
-                    check(original.st_dev == auto.transferLong("temp_dev") &&
-                        original.st_ino == auto.transferLong("temp_ino"))
-                    category = "legacy-destination-open"
-                    val fd = Os.open(file.path, OsConstants.O_RDONLY or OsConstants.O_NOFOLLOW or PRIVATE_OPEN_CLOEXEC, 0)
-                    io.track(FileInputStream(fd)).use { input ->
-                        category = "legacy-destination-open-identity"
-                        check(sameSavedIdentity(original, Os.fstat(input.fd)))
-                        val exact = verify(input.fd, input)
-                        category = "legacy-directory-fsync"
-                        syncPrivateDirectory(checkNotNull(file.parentFile))
-                        category = "destination-owner-recheck"
-                        check(finalOwner()); checkCancellation(stop)
-                        category = "legacy-destination-recheck"
-                        check(sameSavedIdentity(exact.stat, legacyStat(file)))
-                    }
-                } else {
-                    category = "destination-open-readonly"
-                    val descriptor = io.track(resolver.openFileDescriptor(uri, "r", io.signal)
-                        ?: throw IOException("Saved document unavailable"))
-                    io.track(ParcelFileDescriptor.AutoCloseInputStream(descriptor)).use { input ->
-                        val exact = verify(descriptor.fileDescriptor, input)
-                        // Provider URI may have been remapped during fsync. A fresh
-                        // read-only descriptor must still identify that same inode.
-                        // No external provider compare-and-unlink is atomic; never
-                        // claim a guarantee against later independent user edits.
-                        category = "destination-reopen-readonly"
-                        io.track(resolver.openFileDescriptor(uri, "r", io.signal)
-                            ?: throw IOException("Saved document unavailable")).use { current ->
-                            category = "destination-owner-recheck"
-                            check(finalOwner()); checkCancellation(stop)
-                            category = "destination-uri-identity"
-                            val uriMask = savedIdentityMismatchMask(exact.stat, savedDestinationStat(current.fileDescriptor))
-                            if (uriMask != 0) {
-                                category += " fields=" + savedIdentityMismatchFields(uriMask)
-                                error("Saved destination identity changed")
-                            }
-                            if (exact.media != null) {
-                                // A changed MediaStore row/version, changed
-                                // inode or later metadata change is not a
-                                // durable proof even after the second hash.
-                                category = "destination-ctime-row-after"
-                                if (android.os.Build.VERSION.SDK_INT < 30) error("Saved destination identity changed")
-                                check(ownedPublishedMediaWitness(uri, io) == exact.media)
-                                category = "destination-ctime-final-fd"
-                                check(sameSavedIdentity(exact.stat, savedDestinationStat(descriptor.fileDescriptor)) &&
-                                    sameSavedIdentity(exact.stat, savedDestinationStat(current.fileDescriptor)))
-                                checkCancellation(stop)
-                            }
-                        }
-                    }
-                }
-                return true
-            } catch (failure: Exception) {
-                noteRetirement(retirementCategory(category, failure))
-                return false
-            }
-        }
-
-        @androidx.annotation.RequiresApi(30)
-        private fun ownedPublishedMediaWitness(uri: Uri, io: OwnedIo): PublishedMediaWitness {
-            val auto = checkNotNull(checkedAutomatic(journal))
-            check(committed && auto.transferString("kind") == "media" &&
-                auto.transferString("phase") == "published" && destinationUri == uri.toString())
-            val expectedName = checkNotNull(journal.optionalString("destination_name"))
-            check(validTransferFileName(expectedName))
-            val id = ContentUris.parseId(uri)
-            check(id > 0 && uri == ContentUris.withAppendedId(mediaCollection(), id))
-            // Android docs require matching volume version before comparing
-            // generation numbers. Query the original row only, not a path.
-            fun version() = (savedMediaVersion?.invoke() ?: MediaStore.getVersion(context,
-                MediaStore.VOLUME_EXTERNAL_PRIMARY)).also { check(it.isNotBlank()) }
-            val before = version()
-            val witness = resolver.query(MediaStore.setIncludePending(uri), arrayOf(
-                android.provider.BaseColumns._ID, MediaStore.MediaColumns.DISPLAY_NAME,
-                MediaStore.MediaColumns.IS_PENDING, MediaStore.MediaColumns.OWNER_PACKAGE_NAME,
-                MediaStore.MediaColumns.RELATIVE_PATH, MediaStore.MediaColumns.GENERATION_ADDED,
-                MediaStore.MediaColumns.GENERATION_MODIFIED, MediaStore.MediaColumns.IS_TRASHED), null, null, null, io.signal)
-                ?.let(io::track)?.use { cursor ->
-                    check(cursor.moveToFirst() &&
-                        listOf(0, 2, 5, 6, 7).all { cursor.getType(it) == android.database.Cursor.FIELD_TYPE_INTEGER } &&
-                        cursor.getLong(0) == id && cursor.getString(1) == expectedName &&
-                        cursor.getInt(2) == 0 && cursor.getString(3) == context.packageName &&
-                        cursor.getString(4) == DOWNLOAD_PATH && cursor.getInt(7) == 0)
-                    val added = cursor.getLong(5); val modified = cursor.getLong(6)
-                    check(added >= 0 && modified >= added && !cursor.moveToNext())
-                    PublishedMediaWitness(before, added, modified)
-                } ?: error("The original owned Downloads row is unavailable")
-            check(version() == before)
-            return witness
-        }
-
-        private fun retireSavedStage(uri: Uri, io: OwnedIo, stop: () -> Boolean, finalOwner: () -> Boolean = { true }): Boolean {
+        // The saved journal was atomically replaced and directory synced.
+        // Never reopen a destination that its owner may later move or edit.
+        // Only the exact private stage is eligible, never a pending body.
+        private fun retireTerminalStage(stop: () -> Boolean, finalOwner: () -> Boolean = { true }): Boolean {
             check(committed && nextOffset == binding.offer.size &&
                 journal.transferString("prefix_sha256") == binding.offer.sha256)
-            var category = "private-stage-initial"
+            var category = "terminal-stage-shape"
             try {
                 if (!Files.exists(stage.toPath(), LinkOption.NOFOLLOW_LINKS)) return true
-                if (!retireExactPrivateStage(stage, binding.offer, stop, { category = it }) {
-                    verifyAndSyncSavedDestination(uri, io, stop, finalOwner)
-                }) return false
-                category = "private-stage-directory-fsync"
+                requirePrivateFile(stage)
+                val original = Os.lstat(stage.path)
+                check(OsConstants.S_ISREG(original.st_mode) && original.st_size == binding.offer.size &&
+                    original.st_nlink == 1L)
+                category = "terminal-stage-open"
+                val fd = Os.open(stage.path, OsConstants.O_RDONLY or OsConstants.O_NOFOLLOW or
+                    OsConstants.O_NONBLOCK or PRIVATE_OPEN_CLOEXEC, 0)
+                FileInputStream(fd).use { input ->
+                    check(sameSavedIdentity(original, Os.fstat(input.fd)))
+                    checkCancellation(stop)
+                    if (!finalOwner()) return false
+                    beforeTerminalUnlink()
+                    checkCancellation(stop)
+                    check(sameSavedIdentity(original, Os.fstat(input.fd)) &&
+                        sameSavedIdentity(original, Os.lstat(stage.path)) &&
+                        Os.fstat(input.fd).st_nlink == 1L)
+                    category = "terminal-stage-unlink"
+                    Files.delete(stage.toPath())
+                }
+                category = "terminal-stage-directory-fsync"
                 syncPrivateDirectory(directory)
                 return true
             } catch (failure: Exception) {
@@ -1001,17 +858,10 @@ internal class SafTransferStorage(context: Context,
             }
         }
 
-        // Explicit maintenance only. Historical receipt checks remain pure
-        // metadata and never trigger a document re-open or a write. This
-        // reads only the exact original destination under ordinary app grants.
         internal fun retireHistoricalSavedDuplicate(finalOwner: () -> Boolean = { true }, stillCurrent: () -> Boolean): Boolean = ioOperation { io ->
             checkOpen()
             if (!committed || !stillCurrent()) return@ioOperation false
-            if (!Files.exists(stage.toPath(), LinkOption.NOFOLLOW_LINKS)) return@ioOperation true
-            requirePrivateFile(stage)
-            val stop = { io.cancelled.get() || !stillCurrent() }
-            val uri = Uri.parse(checkNotNull(destinationUri))
-            retireSavedStage(uri, io, stop, finalOwner)
+            retireTerminalStage({ io.cancelled.get() || !stillCurrent() }, finalOwner)
         }
 
         private fun checkReadback(input: java.io.InputStream, stop: () -> Boolean) {
@@ -1029,8 +879,6 @@ internal class SafTransferStorage(context: Context,
     }
 
     private data class MediaRow(val name: String, val pending: Boolean)
-    private data class PublishedMediaWitness(val volumeVersion: String, val added: Long, val modified: Long)
-    private data class SavedDestinationProof(val stat: android.system.StructStat, val media: PublishedMediaWitness?)
     @androidx.annotation.RequiresApi(29)
     private fun mediaCollection(): Uri = MediaStore.Downloads.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
     @androidx.annotation.RequiresApi(29)

@@ -5,15 +5,15 @@
       "directory": "centeralssh",
       "role": "ssh",
       "repository": "https://github.com/ItsMeSamey/mysync.git",
-      "commit": "9462fb8dedf0cb70d22afab3e3879804abe4223c",
-      "tree": "d2098b130ae446e39197a76ff928486e29e33cde"
+      "commit": "68b4091dbd9588dddabf4e59bb10928c56fd3235",
+      "tree": "31074dc42cf99a461080184a2b5356b52ae8bf42"
     },
     {
       "directory": "centeralsync",
       "role": "folder-sync-feature",
       "repository": "https://github.com/ItsMeSamey/mysync.git",
-      "commit": "edf76f015b0b30f79b744b9dabd53e9631056875",
-      "tree": "53fcd9903700e923dc381d546fba41d4f9d4fcda"
+      "commit": "965a943ea55a1c7181b9b795edb0b3349e15353e",
+      "tree": "997fb7f9f32c87480e6d1a6294af1e094cc7d7f4"
     },
     {
       "directory": "ui",

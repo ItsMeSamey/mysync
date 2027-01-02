@@ -1,0 +1,46 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index a0648a70..616725f1 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -14,7 +14,7 @@ members = [".", "crates/centeralssh-core", "crates/centeralssh-host", "crates/ce
+ exclude = ["crates/process-wrap"]
+ 
+ [workspace.dependencies]
+-centeral-sdk = { path = "../centeral/crates/centeral-sdk" }
++centeral-sdk = { path = "../mysync/crates/centeral-sdk" }
+ centeralssh-core = { path = "crates/centeralssh-core" }
+ centeralssh-host = { path = "crates/centeralssh-host" }
+ serde = { version = "1", features = ["derive"] }
+@@ -47,14 +47,14 @@ winit = { version = "=0.30.13", default-features = false }
+ # Keep macOS Quit pending until the application completes its shutdown path.
+ [patch.crates-io]
+ process-wrap = { path = "crates/process-wrap" }
+-winit = { path = "../centeral/crates/winit" }
+-iced_winit = { path = "../centeral/crates/iced_winit" }
++winit = { path = "../mysync/crates/winit" }
++iced_winit = { path = "../mysync/crates/iced_winit" }
+ 
+ # Keep software-rendered shadows inside their damage and layer bounds.
+-iced_tiny_skia = { path = "../centeral/crates/iced_tiny_skia" }
++iced_tiny_skia = { path = "../mysync/crates/iced_tiny_skia" }
+ 
+ # Use random-access advice for Linux font metadata discovery.
+-fontdb = { path = "../centeral/crates/fontdb" }
++fontdb = { path = "../mysync/crates/fontdb" }
+ 
+ [profile.android-debug]
+ inherits = "dev"
+diff --git a/crates/centeralssh-core/Cargo.toml b/crates/centeralssh-core/Cargo.toml
+index e43c6df5..7c532510 100644
+--- a/crates/centeralssh-core/Cargo.toml
++++ b/crates/centeralssh-core/Cargo.toml
+@@ -21,7 +21,7 @@ tokio.workspace = true
+ 
+ [dev-dependencies]
+ base64 = "0.22"
+-centeral = { path = "../../../centeral", default-features = false, features = ["local-account"] }
+-peeroxide = { path = "../../../centeral/crates/peeroxide/peeroxide" }
++centeral = { path = "../../../mysync", default-features = false, features = ["local-account"] }
++peeroxide = { path = "../../../mysync/crates/peeroxide/peeroxide" }
+ tokio.workspace = true
+ tempfile = "3"

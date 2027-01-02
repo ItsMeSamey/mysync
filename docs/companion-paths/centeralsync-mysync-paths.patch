@@ -1,0 +1,44 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index eb432bc3..11ce9780 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -17,7 +17,7 @@ exclude = [
+ qa-app-id = ["centeralsync-core/qa-app-id"]
+ 
+ [workspace.dependencies]
+-centeral-sdk = { path = "../centeral/crates/centeral-sdk" }
++centeral-sdk = { path = "../mysync/crates/centeral-sdk" }
+ centeralsync-core = { path = "crates/centeralsync-core" }
+ centeralsync-mode = { path = "crates/centeralsync-mode" }
+ serde = { version = "1", features = ["derive"] }
+@@ -40,12 +40,12 @@ iced_runtime = "=0.14.0"
+ 
+ # Keep macOS Quit pending until the application completes its shutdown path.
+ [patch.crates-io]
+-winit = { path = "../centeral/crates/winit" }
+-iced_winit = { path = "../centeral/crates/iced_winit" }
+-iced_runtime = { path = "../centeral/crates/vendor/iced_runtime-0.14.0" }
++winit = { path = "../mysync/crates/winit" }
++iced_winit = { path = "../mysync/crates/iced_winit" }
++iced_runtime = { path = "../mysync/crates/vendor/iced_runtime-0.14.0" }
+ 
+ # Keep software-rendered shadows inside their damage and layer bounds.
+-iced_tiny_skia = { path = "../centeral/crates/iced_tiny_skia" }
++iced_tiny_skia = { path = "../mysync/crates/iced_tiny_skia" }
+ 
+ # Use random-access advice for Linux font metadata discovery.
+-fontdb = { path = "../centeral/crates/fontdb" }
++fontdb = { path = "../mysync/crates/fontdb" }
+diff --git a/crates/centeralsync-core/Cargo.toml b/crates/centeralsync-core/Cargo.toml
+index c37570c2..f8e0397d 100644
+--- a/crates/centeralsync-core/Cargo.toml
++++ b/crates/centeralsync-core/Cargo.toml
+@@ -25,7 +25,7 @@ thiserror = "2"
+ 
+ [dev-dependencies]
+ tempfile = "3"
+-centeral = { path = "../../../centeral", default-features = false }
++centeral = { path = "../../../mysync", default-features = false }
+ 
+ [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+ rustix = { version = "1.1.4", features = ["fs"] }

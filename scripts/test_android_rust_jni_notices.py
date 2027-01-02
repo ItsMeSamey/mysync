@@ -121,6 +121,37 @@ class AndroidRustJniNoticeTests(unittest.TestCase):
         entry = (f"lib/arm64-v8a/{notices.LIBRARY}", self.jni.read_bytes())
         notices.verify(self.write_apk([entry]), self.assets, self.jni)
 
+    def test_exact_owned_operation_codec_inherits_workspace_mit_not_foreign_alias(self):
+        name = "mysync-operation-codec"
+        codec = self.root / "crates" / name
+        codec.mkdir()
+        manifest = '[package]\nname = "mysync-operation-codec"\nversion = "0.1.0"\nlicense.workspace = true\n'
+        (codec / "Cargo.toml").write_text(manifest)
+        with (self.root / "Cargo.lock").open("a") as lock:
+            lock.write('\n[[package]]\nname = "mysync-operation-codec"\nversion = "0.1.0"\n')
+        self.tree.append(f"{name} v0.1.0 ({codec})")
+        before = self.scratch / "codec-before.json"
+        before.write_bytes(notices.json_bytes({"source": notices.source_fingerprint(self.root), "recipe": self.recipe}))
+        path = self.stage(fresh_source=before)
+        rows = {row["name"]: row for row in json.loads(path.read_bytes())["packages"]}
+        owned = rows[name]
+        self.assertEqual(owned["license_expression"], "MIT")
+        self.assertEqual({row["original_filename"] for row in owned["files"]}, {"LICENSE", "NOTICE"})
+        self.assertEqual({(path.parent / row["path"]).read_bytes() for row in owned["files"]},
+                         {self.mit, (self.root / "NOTICE").read_bytes()})
+        self.assertEqual({row["path"] for row in owned["files"]},
+                         {row["path"] for row in rows[notices.PACKAGE]["files"]})
+        previous = path.read_bytes()
+        # Same name/expression elsewhere is not authority to inherit first-party bytes.
+        foreign = self.root / "crates" / "foreign" / name
+        foreign.mkdir(parents=True)
+        (foreign / "Cargo.toml").write_text(manifest)
+        self.tree[-1] = f"{name} v0.1.0 ({foreign})"
+        before.write_bytes(notices.json_bytes({"source": notices.source_fingerprint(self.root), "recipe": self.recipe}))
+        with self.assertRaisesRegex(ValueError, "No actual license file found for mysync-operation-codec"):
+            self.stage(fresh_source=before)
+        self.assertEqual(path.read_bytes(), previous)
+
     def test_wrong_profile_source_or_producer_bytes_are_rejected(self):
         with self.assertRaisesRegex(ValueError, "match the current inputs"):
             self.stage("release")

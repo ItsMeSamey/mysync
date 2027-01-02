@@ -4,6 +4,7 @@ Build inputs are pinned in [source-pins.json](source-pins.json). Place the
 listed repositories in sibling directories and select their exact commit/tree
 pairs before building. Dependency caches and compiled applications are not
 part of this repository.
+For the canonical `mysync` checkout, apply the exact [companion path patches](docs/companion-paths.md) before building; no `centeral` alias is required.
 
 For Linux, use the [Qt account manager](desktop-native/README.md) to pair devices and sync MyPass login history.
 

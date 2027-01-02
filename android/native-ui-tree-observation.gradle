@@ -91,7 +91,7 @@ abstract class TreeObservationSource implements ValueSource<String, TreeObservat
             Path sync = root.resolveSibling('centeralsync')
             Path feature = Path.of(featurePath).toAbsolutePath().normalize()
             requireInput(feature == sync.resolve('android/feature') && feature.toRealPath() == feature, feature)
-            requireCheckout(sync, 'edf76f015b0b30f79b744b9dabd53e9631056875', '53fcd9903700e923dc381d546fba41d4f9d4fcda')
+            requireCheckout(sync, '965a943ea55a1c7181b9b795edb0b3349e15353e', '997fb7f9f32c87480e6d1a6294af1e094cc7d7f4')
             checkFile(feature.resolve('build.gradle.kts'), '483bcfd74145d49ea5e5d287f7f2e496d7c072aeae0ad2482cb006a5d9b4fe5d')
             checkFile(sync.resolve('android/app/src/main/java/com/smallthingz/centeralsync/PendingFolderPicker.kt'), '7dde92dd545e1a232b9abcaa366ffd18f6a8e7a58203a86e3f27e36900d77150')
         }

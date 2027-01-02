@@ -11,3 +11,6 @@
 #![forbid(unsafe_code)]
 mod wire;
 pub use wire::*;
+
+pub mod owned_body_local;
+pub mod owned_body_reply;

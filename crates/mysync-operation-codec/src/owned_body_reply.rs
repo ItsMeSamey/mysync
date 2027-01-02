@@ -107,3 +107,69 @@ impl Reply{
         let mut b=Vec::new();assert!(Reply::Chunk{token:t,offset:0,length:1}.write(&mut b).is_err());assert!(b.is_empty());assert!(Reply::read(&mut &[6,4][..]).is_err());assert!(Reply::read(&mut &[1,0][..]).is_err());
     }
 }
+
+/// One exact local range result. Complete proves only that requested bytes
+/// arrived; the app must verify its full opaque body and commit it durably
+/// before emitting a distinct authenticated import receipt.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum RangeOutcome {Complete,Unavailable(ReplyStatus)}
+
+/// Decode one already-admitted Read/ReadChild reply sequence with no retained
+/// payload copy. The original caller owns the exact token, range, destination
+/// transaction, and reusable bounded buffer. Any partial error leaves the
+/// caller's transaction unaccepted and the original stream non-reusable.
+/// A terminal RangeDone is consumed but never presumed to be a body ACK.
+pub fn read_range(input:&mut impl Read,expected_token:Token,offset:u64,length:u32,
+    buffer:&mut[u8],mut receive:impl FnMut(&[u8])->Result<(),&'static str>)->Result<RangeOutcome,&'static str>{
+    if !chunk_valid(expected_token,offset,length)||buffer.len()<length as usize{return Err("owned body range");}
+    let end=offset.checked_add(u64::from(length)).ok_or("owned body range")?;
+    let mut next=offset;
+    loop{
+        let reply=Reply::read(input)?;
+        match reply{
+            Reply::Chunk{token,offset,length}=>{
+                if token!=expected_token||offset!=next||next.checked_add(u64::from(length)).is_none_or(|n|n>end){return Err("owned body range chunk");}
+                receive(reply.read_payload(input,buffer)?)?;
+                next+=u64::from(length);
+            }
+            Reply::RangeDone{token,next:terminal} if token==expected_token&&terminal==end&&next==end=>return Ok(RangeOutcome::Complete),
+            Reply::Status(status @ (ReplyStatus::Deferred|ReplyStatus::Denied|ReplyStatus::Stale)) if next==offset=>return Ok(RangeOutcome::Unavailable(status)),
+            _=>return Err("owned body range terminal"),
+        }
+    }
+}
+
+#[cfg(test)]mod range_tests{
+    use super::*;
+    const T:Token=[5;16];
+    fn chunk(out:&mut Vec<u8>,token:Token,offset:u64,data:&[u8]){Reply::write_chunk(out,token,offset,data).unwrap();}
+    fn done(out:&mut Vec<u8>,token:Token,next:u64){Reply::RangeDone{token,next}.write(out).unwrap();}
+    #[test]fn exact_contiguous_range_sequences_use_one_buffer_and_leave_next_header(){
+        let mut rows=Vec::new();chunk(&mut rows,T,11,b"abc");chunk(&mut rows,T,14,b"defg");done(&mut rows,T,18);Reply::Head(None).write(&mut rows).unwrap();
+        let mut input=rows.as_slice();let mut buffer=[0;7];let mut got=Vec::new();
+        assert_eq!(read_range(&mut input,T,11,7,&mut buffer,|bytes|{got.extend_from_slice(bytes);Ok(())}),Ok(RangeOutcome::Complete));
+        assert_eq!(got,b"abcdefg");assert_eq!(Reply::read(&mut input),Ok(Reply::Head(None)));assert!(input.is_empty());
+        let data=vec![0x13;MAX_BODY_CHUNK as usize];let mut rows=Vec::new();chunk(&mut rows,T,0,&data);done(&mut rows,T,data.len() as u64);
+        let mut buffer=vec![0;MAX_BODY_CHUNK as usize];let mut count=0;let mut input=rows.as_slice();
+        assert_eq!(read_range(&mut input,T,0,MAX_BODY_CHUNK,&mut buffer,|bytes|{assert_eq!(bytes,data);count+=1;Ok(())}),Ok(RangeOutcome::Complete));assert_eq!(count,1);
+    }
+    #[test]fn malformed_offset_token_boundary_status_and_sink_never_complete(){
+        let bad=|rows:Vec<u8>|{let mut input=rows.as_slice();let mut buf=[0;7];assert!(read_range(&mut input,T,11,7,&mut buf,|_|Ok(())).is_err());};
+        let mut rows=Vec::new();done(&mut rows,T,18);bad(rows);
+        let mut rows=Vec::new();chunk(&mut rows,[6;16],11,b"abcdefg");done(&mut rows,T,18);bad(rows);
+        let mut rows=Vec::new();chunk(&mut rows,T,12,b"abcdef");done(&mut rows,T,18);bad(rows);
+        let mut rows=Vec::new();chunk(&mut rows,T,11,b"abcdefgh");done(&mut rows,T,19);bad(rows);
+        let mut rows=Vec::new();chunk(&mut rows,T,11,b"abc");chunk(&mut rows,T,13,b"defg");done(&mut rows,T,18);bad(rows);
+        let mut rows=Vec::new();chunk(&mut rows,T,11,b"abcdefg");done(&mut rows,[6;16],18);bad(rows);
+        let mut rows=Vec::new();chunk(&mut rows,T,11,b"abcdefg");done(&mut rows,T,17);bad(rows);
+        let mut rows=Vec::new();chunk(&mut rows,T,11,b"abc");Reply::Status(ReplyStatus::Deferred).write(&mut rows).unwrap();bad(rows);
+        let mut rows=Vec::new();chunk(&mut rows,T,11,b"abcdefg");rows.pop();bad(rows);
+        let mut rows=Vec::new();Reply::Status(ReplyStatus::Applied).write(&mut rows).unwrap();bad(rows);
+        let mut rows=Vec::new();Reply::Status(ReplyStatus::Deferred).write(&mut rows).unwrap();let mut buf=[0;7];
+        assert_eq!(read_range(&mut rows.as_slice(),T,11,7,&mut buf,|_|panic!("no bytes")),Ok(RangeOutcome::Unavailable(ReplyStatus::Deferred)));
+        let mut rows=Vec::new();chunk(&mut rows,T,11,b"abcdefg");done(&mut rows,T,18);
+        assert!(read_range(&mut rows.as_slice(),T,11,7,&mut buf,|_|Err("sink failed")).is_err());
+        assert!(read_range(&mut rows.as_slice(),T,u64::MAX,7,&mut buf,|_|Ok(())).is_err());
+        assert!(read_range(&mut rows.as_slice(),T,11,7,&mut [0;6],|_|Ok(())).is_err());
+    }
+}
